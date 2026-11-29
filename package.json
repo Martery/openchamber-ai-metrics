@@ -1,0 +1,44 @@
+{
+  "name": "openchamber-ai-metrics",
+  "version": "1.0.0",
+  "openchamber": {
+    "apiVersion": 1,
+    "engines": { "openchamber": ">=2.7.3" },
+    "id": "ai-metrics",
+    "name": "AI Metrics",
+    "icon": "bar-chart-2",
+    "contributes": {
+      "panel": { "entry": "panel/index.html", "mobile": true },
+      "page": true,
+      "service": {
+        "entry": "service/main.js",
+        "runtime": "host",
+        "provides": ["opencode"],
+        "keepRunning": true
+      }
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run",
+    "test:unit": "vitest run test/unit",
+    "test:contract": "vitest run test/contract",
+    "test:integration": "vitest run test/integration",
+    "test:panel": "vitest run test/panel",
+    "test:privacy": "vitest run test/privacy",
+    "test:perf": "vitest run test/perf",
+    "build": "node scripts/build.mjs",
+    "verify:manifest": "node scripts/verify-manifest.mjs",
+    "smoke:install": "node scripts/smoke-install.mjs",
+    "verify:artifacts": "node scripts/verify-artifacts.mjs",
+    "check": "npm run typecheck && npm test && npm run build && npm run verify:manifest && npm run smoke:install && npm run verify:artifacts"
+  },
+  "devDependencies": {
+    "@openchamber/sdk": "2.7.3",
+    "@types/node": "24.19.4",
+    "esbuild": "0.28.2",
+    "happy-dom": "21.0.4",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2"
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "previousPresent": true,
+  "probePage": 3,
+  "status": 200,
+  "count": 20,
+  "ids": [
+    "msg_public_0215",
+    "msg_public_0214",
+    "msg_public_0213"
+  ],
+  "times": [
+    1795878612149,
+    1795878303338,
+    1795878297062,
+    1795878030141,
+    1795878023500
+  ],
+  "overlapWithNewerPages": 20,
+  "timeOrder": "descending",
+  "note": "cursor.previous from a deeper page is reverse-only (toward newer), never used for backfill"
+}

@@ -1,0 +1,14 @@
+{
+  "terminal": {
+    "pagesWalked": 23,
+    "lastPageCount": 0,
+    "nextPresentAtLastPage": false,
+    "absentNextMeansStop": true,
+    "note": "chain stops only when next is absent; cursor.previous is never used to extend it"
+  },
+  "repeatedCursor": {
+    "statusA": 200,
+    "statusB": 200,
+    "sameFirstIds": true
+  }
+}

@@ -1,0 +1,61 @@
+{
+  "verdict": "per-session",
+  "pairsChecked": 36,
+  "conclusivePair": {
+    "parent": "ses_public_0216",
+    "child": "ses_public_0217"
+  },
+  "repeats": [
+    {
+      "attempt": 1,
+      "parent": {
+        "status": 200,
+        "tokens": {
+          "input": 455873,
+          "output": 37490,
+          "reasoning": 19068,
+          "cacheRead": 13570560,
+          "cacheWrite": 0
+        },
+        "cost": 0
+      },
+      "child": {
+        "status": 200,
+        "tokens": {
+          "input": 482312,
+          "output": 37822,
+          "reasoning": 38569,
+          "cacheRead": 15962368,
+          "cacheWrite": 0
+        },
+        "cost": 0
+      }
+    },
+    {
+      "attempt": 2,
+      "parent": {
+        "status": 200,
+        "tokens": {
+          "input": 455873,
+          "output": 37490,
+          "reasoning": 19068,
+          "cacheRead": 13570560,
+          "cacheWrite": 0
+        },
+        "cost": 0
+      },
+      "child": {
+        "status": 200,
+        "tokens": {
+          "input": 482312,
+          "output": 37822,
+          "reasoning": 38569,
+          "cacheRead": 15962368,
+          "cacheWrite": 0
+        },
+        "cost": 0
+      }
+    }
+  ],
+  "reason": "parent cumulative input is smaller than child cumulative input in two consecutive reads; subtree-inclusive accounting is impossible"
+}

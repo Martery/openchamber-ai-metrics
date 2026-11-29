@@ -1,0 +1,22 @@
+{
+  "persisted": {
+    "sessionId": "ses_public_0218",
+    "order": "desc",
+    "direction": "next",
+    "limit": 10,
+    "filters": {
+      "parentID": null,
+      "type": null
+    },
+    "cursorPresent": true
+  },
+  "routeUsed": "cursor.next&limit without order",
+  "status": 200,
+  "count": 10,
+  "firstIds": [
+    "msg_public_0205",
+    "msg_public_0204",
+    "msg_public_0203"
+  ],
+  "overlapWithPreRestart": 0
+}

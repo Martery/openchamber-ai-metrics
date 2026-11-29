@@ -1,0 +1,82 @@
+{
+  "sdkConstants": {
+    "SERVICE_HOST_TIMEOUT_MS": 30000,
+    "SERVICE_EVENT_DATA_MAX": 64000,
+    "SERVICE_EVENT_RATE_MAX": 30
+  },
+  "spikeAcceleratedTimeoutMs": 2000,
+  "loopbackValidation": [
+    {
+      "label": "valid loopback 127.0.0.1",
+      "accepted": true
+    },
+    {
+      "label": "valid loopback localhost",
+      "accepted": true
+    },
+    {
+      "label": "valid loopback IPv6",
+      "accepted": true
+    },
+    {
+      "label": "non-loopback public host",
+      "accepted": false
+    },
+    {
+      "label": "loopback-prefix deception",
+      "accepted": false
+    },
+    {
+      "label": "non-http scheme",
+      "accepted": false
+    }
+  ],
+  "guardChecks": {
+    "non-loopback": {
+      "status": "refused",
+      "code": "NON_LOOPBACK_REFUSED"
+    },
+    "non-http-scheme": {
+      "status": "refused",
+      "code": "NON_HTTP_SCHEME_REFUSED"
+    },
+    "oversized-payload": {
+      "status": "refused",
+      "code": "PAYLOAD_TOO_LARGE"
+    }
+  },
+  "redirectPolicy": {
+    "guardedCalls": 5,
+    "policyApplied": 5,
+    "alwaysForcedError": true
+  },
+  "transport": {
+    "success": {
+      "status": "delivered",
+      "code": null,
+      "msBucket": "<100ms"
+    },
+    "redirect-refused": {
+      "status": "error",
+      "code": "HOST_UNAVAILABLE",
+      "msBucket": "<100ms"
+    },
+    "timeout": {
+      "status": "error",
+      "code": "HOST_UNAVAILABLE",
+      "msBucket": "<3s"
+    },
+    "non-loopback-refused": {
+      "status": "error",
+      "code": "HOST_UNAVAILABLE",
+      "msBucket": "<100ms"
+    },
+    "payload-limit": {
+      "status": "error",
+      "code": "HOST_UNAVAILABLE",
+      "msBucket": "<100ms"
+    }
+  },
+  "redirectTargetRequests": 0,
+  "verdict": "PASS"
+}

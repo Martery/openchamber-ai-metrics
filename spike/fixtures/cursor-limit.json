@@ -1,0 +1,6 @@
+{
+  "requestedWithLimit": 10,
+  "actualWithoutLimit": 50,
+  "status": 200,
+  "note": "limit is not assumed sticky; continuation uses actual observed page size"
+}

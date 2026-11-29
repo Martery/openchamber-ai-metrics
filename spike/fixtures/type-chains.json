@@ -1,0 +1,14 @@
+[
+  {
+    "type": "assistant",
+    "status": 200,
+    "count": 10,
+    "nextPresent": true
+  },
+  {
+    "type": "user",
+    "status": 200,
+    "count": 2,
+    "nextPresent": true
+  }
+]

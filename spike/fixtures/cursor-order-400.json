@@ -1,0 +1,22 @@
+[
+  {
+    "cursor": "next",
+    "order": "desc",
+    "status": 400
+  },
+  {
+    "cursor": "next",
+    "order": "asc",
+    "status": 400
+  },
+  {
+    "cursor": "previous",
+    "order": "desc",
+    "status": 400
+  },
+  {
+    "cursor": "previous",
+    "order": "asc",
+    "status": 400
+  }
+]
