@@ -20,7 +20,7 @@ function makeSummary(scope: 'own' | 'tree' = 'own'): SummaryDTO {
   return {
     sessionId: 'ses_a', scope, scopeSessionIds: ['ses_a'],
     historyCoverage: { mode: 'recent', archivedIncluded: false, discoveredSessions: 1, completeSessions: 0, indexedSessions: 1, complete: false },
-    aggregateVersion: 1, captureState: 'live', localReady: true, sourceGeneration: 1, sourceChanged: false,
+    aggregateVersion: 1, captureState: 'live', localReady: true, sourceGeneration: 1, sourceChanged: false, backfillJob: null,
     totalTokens: { value: 1900, coverage: { known: 1, total: 1, complete: true } },
     tokenComposition: {
       input: { value: 1000, coverage: { known: 1, total: 1, complete: true } },

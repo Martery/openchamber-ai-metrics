@@ -38,7 +38,7 @@ describe('Stage 2 API pagination', () => {
       expect(page1.nextCursor).not.toBeNull();
       expect(page1.overflowCount).toBe(2);
       const decoded = decodeCursor(page1.nextCursor, {
-        sourceId: 'src', kind: 'sessions', scope: 'own', revision: '0', settings: JSON.stringify(ctx.backfill.settings)
+        sourceId: 'src', kind: 'sessions', scope: 'own', revision: '0', sourceGeneration: '1', settings: JSON.stringify(ctx.backfill.settings)
       });
       expect(decoded).toBe(page1.items[0].sessionId);
       const second = handleApi('GET', '/v1/sessions', new URLSearchParams(`limit=1&cursor=${encodeURIComponent(page1.nextCursor!)}`), ctx) as any;

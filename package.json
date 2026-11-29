@@ -1,6 +1,6 @@
 {
   "name": "openchamber-ai-metrics",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "openchamber": {
     "apiVersion": 1,
     "engines": { "openchamber": ">=2.7.3" },
@@ -31,6 +31,7 @@
     "verify:manifest": "node scripts/verify-manifest.mjs",
     "smoke:install": "node scripts/smoke-install.mjs",
     "verify:artifacts": "node scripts/verify-artifacts.mjs",
+    "smoke:real-host": "node scripts/smoke-real-host.mjs",
     "check": "npm run typecheck && npm test && npm run build && npm run verify:manifest && npm run smoke:install && npm run verify:artifacts"
   },
   "devDependencies": {

@@ -14,7 +14,7 @@ const makeSummary = (): SummaryDTO => ({
   sessionId: 'ses_child', scope: 'own', scopeSessionIds: ['ses_child'],
   historyCoverage: { mode: 'recent', archivedIncluded: false, discoveredSessions: 1, completeSessions: 0, indexedSessions: 1, complete: false },
   aggregateVersion: 1, captureState: 'live', localReady: true,
-  sourceGeneration: 1, sourceChanged: false,
+  sourceGeneration: 1, sourceChanged: false, backfillJob: null,
   totalTokens: { value: 1900, coverage: { known: 1, total: 1, complete: false } },
   tokenComposition: {
     input: { value: 1000, coverage: { known: 1, total: 1, complete: true } },
@@ -73,8 +73,8 @@ vi.mock('@openchamber/sdk', () => ({
   connectHost: () => ({
     onReady: (listener: (ctx: any) => void) => { readyListeners.push(listener); },
     onServiceEvent: (listener: (event: { topic: string; data: unknown }) => void) => { eventListeners.push(listener); },
-    serviceRequest: async ({ path }: { path: string }) => {
-      requests.push(path);
+    serviceRequest: async ({ path, body }: { path: string; body?: unknown }) => {
+      requests.push(path + (body === undefined ? '' : `?body=${JSON.stringify(body)}`));
       const json = (value: unknown) => ({ status: 200, body: JSON.stringify(value) });
       if (path.startsWith('/v1/status')) return json({
         ok: true, data: { captureState: 'live', localReady: true, eventGapCount: 0, lastResyncAt: 5000 }
@@ -100,7 +100,11 @@ vi.mock('@openchamber/sdk', () => ({
       ], 'cursor-group'));
       if (path.startsWith('/v1/settings')) return json({ ok: true, data: { retentionDays: 90, includeArchived: false, backfillLimit: 50 } });
       if (path.startsWith('/v1/data/clear')) return json({ ok: true, data: { cleared: true } });
-      if (path.includes('/backfill')) return json({ ok: true, data: { jobId: 'j1', resumed: false } });
+      if (path.includes('/backfill')) return json({ ok: true, data: {
+        jobId: 'j1', resumed: false, job: { jobId: 'j1', sessionId: 'ses_child', scope: 'own', mode: 'recent',
+          trigger: 'panel-open', state: 'completed', currentSession: null, pagesCommitted: 1,
+          sessionsTotal: 1, sessionsCompleted: 1, errorClass: null, startedAt: 1, finishedAt: 2, updatedAt: 3 }
+      } });
       if (path.startsWith('/v1/session/')) {
         if (permissionError) return { status: 403, body: JSON.stringify({ ok: false, error: { code: 'PERMISSION_REQUIRED', message: 'Denied.', retryable: false } }) };
         if (errorCodeOverride) return { status: 503, body: JSON.stringify({ ok: false, error: { code: errorCodeOverride, message: 'Unavailable.', retryable: true } }) };
@@ -195,7 +199,12 @@ describe('full panel UX', () => {
     scopeSelect.dispatchEvent(new Event('change'));
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(requests.some((path) => path.includes('scope=tree'))).toBe(true);
-    expect(requests.some((path) => path.includes('/backfill'))).toBe(false); // selection never mutates
+    // Panel open sends exactly one automatic own/recent announcement; a scope
+    // change never triggers an additional backfill.
+    const backfills = requests.filter((path) => path.includes('/backfill'));
+    expect(backfills.length).toBe(1);
+    expect(backfills[0]).toContain('trigger');
+    expect(backfills[0]).toContain('panel-open');
   });
 
   it('shows the 2.8 cumulative cross-check as a separate labeled badge', async () => {

@@ -5,6 +5,8 @@ export type CursorBinding = {
   kind: 'sessions' | 'steps' | 'tree' | 'breakdowns';
   scope: Scope;
   revision: string;
+  /** Source generation invalidates every cursor on clear/rotation. */
+  sourceGeneration: string;
   settings: string;
   filter?: string;
   sort?: string;
@@ -23,6 +25,7 @@ export function decodeCursor(token: string | null, expected: Omit<CursorBinding,
     if ('offset' in parsed || 'page' in parsed) return null;
     if (parsed.sourceId !== expected.sourceId || parsed.kind !== expected.kind
       || parsed.scope !== expected.scope || parsed.revision !== expected.revision
+      || parsed.sourceGeneration !== expected.sourceGeneration
       || parsed.settings !== expected.settings || (parsed.filter ?? '') !== (expected.filter ?? '')
       || (parsed.sort ?? '') !== (expected.sort ?? '')) return null;
     return typeof parsed.cursor === 'string' ? parsed.cursor : null;

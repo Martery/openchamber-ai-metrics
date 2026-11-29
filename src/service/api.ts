@@ -26,6 +26,8 @@ export type ApiContext = {
   localBindMs: number | null;
   storageReadyMs: number | null;
   captureState: string;
+  /** Confirmed clear reruns the shared resolution routine (no direct completion shortcut). */
+  rerunResolution?: () => void;
 };
 
 const DEFAULT_SETTINGS: SettingsDTO = { retentionDays: 90, includeArchived: false, backfillLimit: 50 };
@@ -35,12 +37,26 @@ const scopeOf = (search: URLSearchParams): Scope => search.get('scope') === 'tre
 const outcomeOf = (step: { outcome?: import('../shared/contracts').StepOutcome; errorType: string | null; timing: { firstToken: number | null } }): import('../shared/contracts').StepOutcome =>
   step.outcome ?? (step.errorType !== null ? 'failed' : step.timing.firstToken !== null ? 'completed' : 'timing_unavailable');
 
+/** Single mapper shared by POST /backfill, GET /jobs, status and summary. */
+const jobDto = (row: any): import('../shared/contracts').JobDTO | null => row ? ({
+  jobId: row.job_id, sessionId: row.session_id, scope: row.scope, mode: row.mode,
+  trigger: row.trigger ?? 'manual', state: row.state,
+  currentSession: row.current_session ?? null,
+  pagesCommitted: Number(row.pages_committed ?? 0),
+  sessionsTotal: Number(row.sessions_total ?? 0),
+  sessionsCompleted: Number(row.sessions_completed ?? 0),
+  errorClass: row.error_class ?? null,
+  startedAt: Number(row.started_at ?? 0), finishedAt: row.finished_at ?? null,
+  updatedAt: Number(row.updated_at ?? 0)
+}) : null;
+
 function cursorBinding(ctx: ApiContext, kind: 'sessions' | 'steps' | 'tree' | 'breakdowns', scope: Scope) {
   return {
     sourceId: ctx.source.sourceId,
     kind,
     scope,
     revision: String(ctx.store.aggregateVersion('global')),
+    sourceGeneration: String(ctx.source.generationValue),
     settings: JSON.stringify(ctx.backfill.settings)
   };
 }
@@ -56,13 +72,27 @@ const storeRetries = (ctx: ApiContext, id: string) =>
 const storeExecutions = (ctx: ApiContext, id: string) =>
   typeof ctx.store.executionEvents === 'function' ? ctx.store.executionEvents(id) : [];
 
-function sessionItem(snapshot: SessionSnapshot): SessionListItem {
+function sessionItem(snapshot: SessionSnapshot, isCurrent = false): SessionListItem {
+  const unknown = snapshot.historyState === 'unknown';
   return {
-    sessionId: snapshot.sessionId, parentId: snapshot.parentId, projectId: snapshot.projectId,
-    activityAt: snapshot.activityAt, indexedSteps: snapshot.indexedCount,
-    historyComplete: snapshot.historyState === 'complete', archived: !!snapshot.archived, deleted: !!snapshot.deleted
+    sessionId: snapshot.sessionId, parentId: snapshot.parentId ?? null, projectId: snapshot.projectId ?? null,
+    activityAt: snapshot.activityAt ?? null,
+    indexedSteps: unknown ? null : snapshot.indexedCount,
+    historyComplete: unknown ? null : snapshot.historyState === 'complete',
+    archived: unknown ? null : !!snapshot.archived,
+    deleted: unknown ? null : !!snapshot.deleted,
+    isCurrent
   };
 }
+
+/** Synthetic placeholder for a host-selected chat that has not been discovered yet. */
+const currentPlaceholder = (sessionId: string): SessionSnapshot => ({
+  sessionId, parentId: null, projectId: null, createdAt: null, activityAt: null,
+  archived: 0, deleted: 0, historyState: 'unknown', indexedCount: 0,
+  oldestIndexedAt: null, newestIndexedAt: null, liveCaptureStart: null,
+  costUsd: null, input: null, output: null, reasoning: null, cacheRead: null, cacheWrite: null,
+  observedAt: null
+}) as unknown as SessionSnapshot;
 
 function membersFor(ctx: ApiContext, sessionId: string, scope: Scope, includeArchived: boolean): string[] {
   if (scope === 'own') return [sessionId];
@@ -553,7 +583,11 @@ function summaryRoute(ctx: ApiContext, sessionId: string, scope: Scope, members:
     streamMs: agg.streamMs, afterStreamMs: agg.afterStreamMs,
     toolOccupiedMs, otherAfterStreamMs, dataQualityCount: agg.dataQualityCount,
     reconciliation, failures, failureEvents,
-    latestSteps, indexedSteps: allSteps.length, historyComplete: complete
+    latestSteps, indexedSteps: allSteps.length, historyComplete: complete,
+    // findJobForSession already returns a normalized camelCase JobDTO; mapping
+    // it through jobDto (a raw-row mapper) would blank every field.
+    backfillJob: typeof ctx.backfill.findJobForSession === 'function'
+      ? ctx.backfill.findJobForSession(sessionId, scope) : null
   } as SummaryDTO);
 }
 
@@ -572,6 +606,15 @@ export function handleApi(method: string, pathname: string, search: URLSearchPar
       permissionRequired: !!(ctx.live as any).permissionRequired,
       streamReady: !!(ctx.live as any).streamReady,
       resyncComplete: !!(ctx.live as any).resyncComplete,
+      currentSessionId: typeof ctx.store.getCurrentHostSession === 'function' ? ctx.store.getCurrentHostSession(ctx.source.sourceId) : null,
+      ...(() => {
+        const listed = typeof ctx.store.listJobs === 'function'
+          ? ctx.store.listJobs(ctx.source.sourceId) : { items: [] as any[], total: 0 };
+        return {
+          backfillJobs: listed.items.map(jobDto).filter((job): job is import('../shared/contracts').JobDTO => !!job).slice(0, 10),
+          backfillJobsOverflowCount: Math.max(0, listed.total - 10)
+        };
+      })(),
       capabilities: ['opencode']
     } as StatusDTO);
   }
@@ -580,18 +623,26 @@ export function handleApi(method: string, pathname: string, search: URLSearchPar
     const limit = clamp(Number(search.get('limit')), 20, 100);
     const binding = cursorBinding(ctx, 'sessions', 'own');
     const before = decodeCursor(search.get('cursor'), binding);
-    // The picker shows roots plus locally known orphans only. Ordinary
-    // descendants are reachable from their root and deleted rows are excluded.
+    // One canonical ordered list: host-current chat first (real or synthetic),
+    // then roots and locally known orphans excluding the current ID.
+    const currentId = typeof ctx.store.getCurrentHostSession === 'function'
+      ? ctx.store.getCurrentHostSession(ctx.source.sourceId) : null;
     const known = new Set(ctx.store.knownSessionIds());
-    const all = ctx.store.recentSessions(10000, ctx.backfill.settings.includeArchived)
-      .filter((snapshot) => !snapshot.parentId || !known.has(snapshot.parentId));
-    const index = before ? all.findIndex((s) => s.sessionId === before) : -1;
+    const rest = ctx.store.recentSessions(10000, ctx.backfill.settings.includeArchived)
+      .filter((snapshot) => snapshot.sessionId !== currentId
+        && (!snapshot.parentId || !known.has(snapshot.parentId)))
+      .map((snapshot) => ({ snapshot, isCurrent: false }));
+    const current = currentId
+      ? [{ snapshot: ctx.store.sessionSnapshot(currentId) ?? currentPlaceholder(currentId), isCurrent: true }]
+      : [];
+    const all = [...current, ...rest];
+    const index = before ? all.findIndex((entry) => entry.snapshot.sessionId === before) : -1;
     const start = before ? (index >= 0 ? index + 1 : 0) : 0;
     const rows = all.slice(start, start + limit);
     return ok({
-      items: rows.map(sessionItem),
+      items: rows.map((entry) => sessionItem(entry.snapshot, entry.isCurrent)),
       nextCursor: rows.length === limit && start + limit < all.length
-        ? encodeCursor({ ...binding, cursor: rows[rows.length - 1].sessionId }) : null,
+        ? encodeCursor({ ...binding, cursor: rows[rows.length - 1].snapshot.sessionId }) : null,
       overflowCount: Math.max(0, all.length - start - rows.length)
     } as Page<SessionListItem>);
   }
@@ -625,10 +676,9 @@ export function handleApi(method: string, pathname: string, search: URLSearchPar
     ctx.store.clearAllMetrics();
     if (typeof ctx.live.resetAfterClear === 'function') ctx.live.resetAfterClear();
     if (typeof ctx.store.checkpoint === 'function') ctx.store.checkpoint();
-    if (wasRunning && typeof ctx.live.start === 'function') {
-      ctx.live.start();
-      if (typeof ctx.live.completeInitialResync === 'function') ctx.live.completeInitialResync();
-    }
+    if (wasRunning && typeof ctx.live.start === 'function') ctx.live.start();
+    // No direct resync shortcut: rerun the shared generation-checked routine.
+    if (typeof ctx.rerunResolution === 'function') ctx.rerunResolution();
     return ok({ cleared: true });
   }
 
@@ -636,12 +686,7 @@ export function handleApi(method: string, pathname: string, search: URLSearchPar
   if (jobMatch) {
     const row = ctx.store.getJob(decodeURIComponent(jobMatch[1]));
     if (!row) return fail('NOT_FOUND', 'Unknown job.', false);
-    return ok({
-      jobId: row.job_id, sessionId: row.session_id, scope: row.scope, mode: row.mode,
-      state: row.state, currentSession: row.current_session ?? null,
-      pagesCommitted: Number(row.pages_committed), errorClass: row.error_class ?? null,
-      updatedAt: Number(row.updated_at)
-    } as JobDTO);
+    return ok(jobDto(row) as JobDTO);
   }
 
   const match = /^\/v1\/session\/([^/]+)(?:\/(steps|tree|breakdowns|backfill|backfill\/cancel))?$/.exec(pathname);
@@ -652,9 +697,22 @@ export function handleApi(method: string, pathname: string, search: URLSearchPar
   ctx.backfill.touch(sessionId);
 
   if (sub === 'backfill' && method === 'POST') {
-    const input = (body ?? {}) as { scope?: Scope; mode?: 'recent' | 'full' };
-    const result = ctx.backfill.start(sessionId, input.scope === 'tree' ? 'tree' : 'own', input.mode === 'recent' ? 'recent' : 'full');
-    return ok({ ...result, job: ctx.store.getJob(result.jobId) });
+    const input = (body ?? {}) as { scope?: unknown; mode?: unknown; trigger?: unknown };
+    const requestScope = input.scope;
+    const requestMode = input.mode;
+    const trigger = input.trigger === undefined ? 'manual' : input.trigger;
+    if (requestScope !== 'own' && requestScope !== 'tree'
+      || requestMode !== 'recent' && requestMode !== 'full'
+      || (trigger !== 'panel-open' && trigger !== 'manual')
+      || (trigger === 'panel-open' && (requestScope !== 'own' || requestMode !== 'recent'))) {
+      return fail('INVALID_REQUEST', 'Invalid scope, mode or trigger.', false);
+    }
+    if (trigger === 'panel-open') {
+      if (typeof ctx.store.setCurrentHostSession === 'function'
+        && ctx.store.setCurrentHostSession(sessionId, ctx.source.sourceId)) ctx.store.bumpAggregate('global');
+    }
+    const result = ctx.backfill.start(sessionId, requestScope, requestMode, trigger);
+    return ok({ ...result, job: jobDto(ctx.store.getJob(result.jobId)) });
   }
   if (sub === 'backfill/cancel' && method === 'POST') {
     const bodyScope = (body as { scope?: string } | undefined)?.scope;

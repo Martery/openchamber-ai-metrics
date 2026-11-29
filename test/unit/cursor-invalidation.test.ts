@@ -94,7 +94,8 @@ describe('global cursor invalidation', () => {
       } as any;
       const backfill = new Backfill(client, store, source, () => {});
       const before = store.aggregateVersion('global');
-      const nodes = await (backfill as any).discover('ses_root', source.capture());
+      const nodes = await (backfill as any).discover('ses_root', source.capture(),
+        (backfill as any).token('probe'), 'probe', 'tree');
       expect(nodes.some((node: { id: string }) => node.id === 'ses_child')).toBe(true);
       expect(store.sessionSnapshot('ses_child')).not.toBeNull();
       expect(store.aggregateVersion('global')).toBeGreaterThan(before);
@@ -118,7 +119,8 @@ describe('global cursor invalidation', () => {
       } as any;
       const backfill = new Backfill(client, store, source, () => {});
       const before = store.aggregateVersion('global');
-      await (backfill as any).discover('ses_root', source.capture());
+      await (backfill as any).discover('ses_root', source.capture(),
+        (backfill as any).token('probe'), 'probe', 'tree');
       expect(store.sessionSnapshot('ses_child')?.deleted).toBe(1);
       expect(store.aggregateVersion('global')).toBeGreaterThan(before);
     } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }

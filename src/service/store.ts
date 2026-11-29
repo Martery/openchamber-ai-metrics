@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { migrate } from './migrate';
+import { normalizeErrorClass } from './opencode';
 import type { StepMetrics, TokenFields } from '../shared/contracts';
 
 export type ToolRow = {
@@ -606,32 +607,70 @@ export class Store {
     this.setMeta('settings', JSON.stringify(value));
   }
 
-  saveJob(job: { jobId: string; sessionId: string; scope: string; mode: string; state: string; currentSession: string | null; pagesCommitted: number; errorClass: string | null; updatedAt: number }): void {
-    this.db.prepare(`INSERT INTO jobs(job_id,source_id,session_id,scope,mode,state,current_session,pages_committed,error_class,updated_at)
-      VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(job_id) DO UPDATE SET
+  private normalizeJobRow(row: any): any {
+    if (!row) return null;
+    return { ...row, error_class: normalizeErrorClass(row.error_class) };
+  }
+
+  saveJob(job: { jobId: string; sessionId: string; scope: string; mode: string; state: string; currentSession: string | null; pagesCommitted: number; errorClass: string | null; updatedAt: number; trigger?: string; sessionsTotal?: number; sessionsCompleted?: number; startedAt?: number; finishedAt?: number | null }): void {
+    this.db.prepare(`INSERT INTO jobs(job_id,source_id,session_id,scope,mode,trigger,state,current_session,pages_committed,
+      sessions_total,sessions_completed,error_class,started_at,finished_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(job_id) DO UPDATE SET
       state=excluded.state, current_session=excluded.current_session, pages_committed=excluded.pages_committed,
-      error_class=excluded.error_class, updated_at=excluded.updated_at`)
-      .run(job.jobId, this.defaultSourceId(), job.sessionId, job.scope, job.mode, job.state,
-        job.currentSession, job.pagesCommitted, job.errorClass, job.updatedAt);
+      sessions_total=excluded.sessions_total, sessions_completed=excluded.sessions_completed,
+      error_class=excluded.error_class, started_at=excluded.started_at, finished_at=excluded.finished_at,
+      updated_at=excluded.updated_at`)
+      .run(job.jobId, this.defaultSourceId(), job.sessionId, job.scope, job.mode,
+        job.trigger ?? 'manual', job.state, job.currentSession, job.pagesCommitted,
+        job.sessionsTotal ?? 0, job.sessionsCompleted ?? 0,
+        normalizeErrorClass(job.errorClass), job.startedAt ?? 0, job.finishedAt ?? null, job.updatedAt);
   }
 
   getJob(jobId: string, sourceId: string = this.defaultSourceId()): any | null {
-    return this.db.prepare('SELECT * FROM jobs WHERE job_id=? AND source_id=?').get(jobId, sourceId) ?? null;
+    return this.normalizeJobRow(this.db.prepare('SELECT * FROM jobs WHERE job_id=? AND source_id=?').get(jobId, sourceId) ?? null);
+  }
+
+  /** Bounded projection: SQL returns at most 10 rows plus a separate total. */
+  listJobs(sourceId: string = this.defaultSourceId(), limit = 10): { items: any[]; total: number } {
+    const rows = this.db.prepare(`SELECT * FROM jobs WHERE source_id=?
+      ORDER BY CASE WHEN state IN ('queued','running','paused') THEN 0 ELSE 1 END,
+      updated_at DESC, job_id DESC LIMIT ?`).all(sourceId, limit) as any[];
+    const totalRow = this.db.prepare('SELECT COUNT(*) AS n FROM jobs WHERE source_id=?').get(sourceId) as { n: number };
+    return { items: rows.map((row) => this.normalizeJobRow(row)), total: Number(totalRow.n) };
+  }
+
+  /** Bounded latest-job lookup for a session/scope. */
+  getJobsForSession(sessionId: string, scope: string, sourceId: string = this.defaultSourceId(), limit = 10): any[] {
+    const rows = this.db.prepare(`SELECT * FROM jobs WHERE source_id=? AND session_id=? AND scope=?
+      ORDER BY updated_at DESC, job_id DESC LIMIT ?`).all(sourceId, sessionId, scope, limit) as any[];
+    return rows.map((row) => this.normalizeJobRow(row));
+  }
+
+  getCurrentHostSession(sourceId: string = this.defaultSourceId()): string | null {
+    return this.getMeta(`source_current_host_session:${sourceId}`);
+  }
+
+  setCurrentHostSession(sessionId: string, sourceId: string = this.defaultSourceId()): boolean {
+    const prior = this.getCurrentHostSession(sourceId);
+    if (prior === sessionId) return false;
+    this.setMeta(`source_current_host_session:${sourceId}`, sessionId);
+    return true;
   }
 
   findJob(sessionId: string, scope: string, mode: string, sourceId: string = this.defaultSourceId()): any | null {
-    return this.db.prepare('SELECT * FROM jobs WHERE session_id=? AND scope=? AND mode=? AND source_id=? ORDER BY updated_at DESC LIMIT 1')
-      .get(sessionId, scope, mode, sourceId) ?? null;
+    return this.normalizeJobRow(this.db.prepare('SELECT * FROM jobs WHERE session_id=? AND scope=? AND mode=? AND source_id=? ORDER BY updated_at DESC, job_id DESC LIMIT 1')
+      .get(sessionId, scope, mode, sourceId) ?? null);
   }
 
   /** Active job for a session/scope, independent of recent/full mode. */
   findActiveJob(sessionId: string, scope: string, sourceId: string = this.defaultSourceId()): any | null {
-    return this.db.prepare("SELECT * FROM jobs WHERE session_id=? AND scope=? AND source_id=? AND state IN ('queued','running','paused') ORDER BY updated_at DESC LIMIT 1")
-      .get(sessionId, scope, sourceId) ?? null;
+    return this.normalizeJobRow(this.db.prepare("SELECT * FROM jobs WHERE session_id=? AND scope=? AND source_id=? AND state IN ('queued','running','paused') ORDER BY updated_at DESC, job_id DESC LIMIT 1")
+      .get(sessionId, scope, sourceId) ?? null);
   }
 
   activeJobs(sourceId: string = this.defaultSourceId()): any[] {
-    return this.db.prepare("SELECT * FROM jobs WHERE source_id=? AND state IN ('queued','running') ORDER BY updated_at DESC").all(sourceId) as any[];
+    return (this.db.prepare("SELECT * FROM jobs WHERE source_id=? AND state IN ('queued','running') ORDER BY updated_at DESC, job_id DESC").all(sourceId) as any[])
+      .map((row) => this.normalizeJobRow(row));
   }
 
   /**

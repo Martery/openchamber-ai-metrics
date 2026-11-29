@@ -150,8 +150,12 @@ export function normalizeSession(value: unknown): NormalizedSession | null {
     parentId: strOrNull(s.parentID),
     projectId: strOrNull(s.projectID),
     createdAt: intOrNull(obj(s.time).created),
-    activityAt: intOrNull(obj(s.time).updated),
-    archived: s.archived === true ? 1 : 0,
+    // Activity is derived only from allowlisted lifecycle events; never from
+    // time.updated (which may be a metadata refresh).
+    activityAt: null,
+    // Floor dialect: archived:boolean. 2.8 dialect: time.archived finite
+    // timestamp (including 0). time.updated is never archive/activity time.
+    archived: (s.archived === true || intOrNull(obj(s.time).archived) !== null) ? 1 : 0,
     costUsd: intOrNull(s.cost),
     tokens,
     // A missing time.updated is unknown, not "now"; never fabricate timestamps.

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { decodeCursor, encodeCursor } from '../../src/shared/cursors';
 
-const expected = { sourceId: 'src1', kind: 'steps' as const, scope: 'own' as const, revision: '7', settings: '{}' };
+const expected = { sourceId: 'src1', kind: 'steps' as const, scope: 'own' as const, revision: '7', sourceGeneration: '3', settings: '{}' };
 
 describe('opaque panel cursors', () => {
   it('round-trips a bound cursor', () => {
@@ -17,5 +17,7 @@ describe('opaque panel cursors', () => {
     const wrongRevision = encodeCursor({ ...expected, revision: '8', cursor: 'msg_42' });
     expect(decodeCursor(wrongRevision, expected)).toBeNull();
     expect(decodeCursor('garbage', expected)).toBeNull();
+    const wrongGeneration = encodeCursor({ ...expected, sourceGeneration: '4', cursor: 'msg_42' });
+    expect(decodeCursor(wrongGeneration, expected)).toBeNull();
   });
 });

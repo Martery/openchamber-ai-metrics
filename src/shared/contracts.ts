@@ -16,15 +16,24 @@ export type HistoryCoverage = {
   complete: boolean;
 };
 
+export type BackfillTrigger = 'panel-open' | 'manual';
+
+export type BackfillRequest = {
+  scope: Scope;
+  mode: 'recent' | 'full';
+  trigger?: BackfillTrigger;
+};
+
 export type SessionListItem = {
   sessionId: string;
   parentId: string | null;
   projectId: string | null;
   activityAt: number | null;
-  indexedSteps: number;
-  historyComplete: boolean;
-  archived: boolean;
-  deleted: boolean;
+  indexedSteps: number | null;
+  historyComplete: boolean | null;
+  archived: boolean | null;
+  deleted: boolean | null;
+  isCurrent: boolean;
 };
 
 export type TreeRowDTO = {
@@ -48,10 +57,15 @@ export type JobDTO = {
   sessionId: string;
   scope: Scope;
   mode: 'recent' | 'full';
+  trigger: BackfillTrigger;
   state: 'queued' | 'running' | 'paused' | 'completed' | 'failed';
   currentSession: string | null;
   pagesCommitted: number;
+  sessionsTotal: number;
+  sessionsCompleted: number;
   errorClass: string | null;
+  startedAt: number;
+  finishedAt: number | null;
   updatedAt: number;
 };
 
@@ -300,6 +314,7 @@ export type SummaryDTO = {
   reconciliation: ReconciliationDTO;
   failures: FailureSummary;
   failureEvents: FailureEventDTO[];
+  backfillJob: JobDTO | null;
 };
 
 export type StatusDTO = {
@@ -319,6 +334,9 @@ export type StatusDTO = {
   permissionRequired?: boolean;
   streamReady: boolean;
   resyncComplete: boolean;
+  currentSessionId: string | null;
+  backfillJobs: JobDTO[];
+  backfillJobsOverflowCount: number;
   capabilities: string[];
 };
 

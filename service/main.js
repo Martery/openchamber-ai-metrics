@@ -77,8 +77,221 @@ var import_node_sqlite = require("node:sqlite");
 var import_node_crypto2 = require("node:crypto");
 var import_node_path = require("node:path");
 
+// src/service/opencode.ts
+var MAX_TRANSFER_BYTES = 8e6;
+var INACTIVITY_MS = 2e4;
+var ALLOWED = [
+  /^\/api\/session$/,
+  /^\/api\/session\/active$/,
+  /^\/api\/session\/[^/]+$/,
+  /^\/api\/session\/[^/]+\/message$/,
+  /^\/api\/session\/[^/]+\/message\/[^/]+$/,
+  /^\/api\/project$/
+];
+var TRANSPORT_ERRORS = {
+  PERMISSION: "PERMISSION_REQUIRED",
+  CAP_413: "CAP_EXCEEDED",
+  TRANSFER_CAP: "TRANSFER_CAP_EXCEEDED",
+  JSON_INACTIVITY: "JSON_INACTIVITY",
+  SSE_HEADER_INACTIVITY: "SSE_HEADER_INACTIVITY",
+  SSE_INACTIVITY: "SSE_INACTIVITY",
+  ABORT: "ABORTED",
+  REDIRECT: "REDIRECT_REFUSED",
+  NETWORK: "NETWORK_ERROR",
+  INVALID_RESPONSE: "INVALID_RESPONSE"
+};
+function classifyTransportError(error) {
+  const e = error;
+  if (e?.name === "AbortError" || e?.code === "ABORT_ERR" || e?.cause?.code === "ABORT_ERR") {
+    return TRANSPORT_ERRORS.ABORT;
+  }
+  const code = e?.cause?.code ?? e?.code ?? "";
+  const causeText = `${e?.cause?.message ?? ""} ${e?.message ?? ""}`;
+  if (["ERR_TOO_MANY_REDIRECTS", "ERR_REDIRECT", "ERR_UNSAFE_REDIRECT", "UND_ERR_REDIRECT"].includes(code) || /redirect/i.test(causeText)) {
+    return TRANSPORT_ERRORS.REDIRECT;
+  }
+  if (error instanceof TypeError) return TRANSPORT_ERRORS.NETWORK;
+  return null;
+}
+var OpenCodeError = class extends Error {
+  constructor(code, status = null) {
+    super(code);
+    this.code = code;
+    this.status = status;
+  }
+  code;
+  status;
+};
+var ERROR_CLASS_ALLOWLIST = [
+  "PERMISSION_REQUIRED",
+  "NOT_FOUND",
+  "PARENT_UNAVAILABLE",
+  "PARENT_CYCLE",
+  "DEPTH_LIMIT",
+  "CURSOR_CYCLE",
+  "CAP_EXCEEDED",
+  "TRANSFER_CAP_EXCEEDED",
+  "SOURCE_UNAVAILABLE",
+  "RATE_LIMITED",
+  "NETWORK_ERROR",
+  "REDIRECT_REFUSED",
+  "JSON_INACTIVITY",
+  "INVALID_RESPONSE",
+  "ABORTED",
+  "STALE_BATCH",
+  "SOURCE_ROTATED",
+  "SUPERSEDED_BY_FULL",
+  "BACKFILL_FAILED"
+];
+function normalizeErrorClass(code) {
+  if (code === null || code === void 0) return null;
+  const value = typeof code === "string" ? code : "";
+  if (value === "") return null;
+  if (value === "EMPTY_RESPONSE") return TRANSPORT_ERRORS.INVALID_RESPONSE;
+  if (value === "REQUEST_FAILED") return "SOURCE_UNAVAILABLE";
+  if (value === "SSE_HEADER_INACTIVITY" || value === "SSE_INACTIVITY") return TRANSPORT_ERRORS.JSON_INACTIVITY;
+  return ERROR_CLASS_ALLOWLIST.includes(value) ? value : "BACKFILL_FAILED";
+}
+async function withSemaphore(slots, task) {
+  const acquire = async () => {
+    if (slots.active < 2) {
+      slots.active += 1;
+      return;
+    }
+    await new Promise((resolve) => slots.waiters.push(resolve));
+    slots.active += 1;
+  };
+  await acquire();
+  try {
+    return await task();
+  } finally {
+    slots.active -= 1;
+    const next = slots.waiters.shift();
+    if (next) next();
+  }
+}
+var OpenCodeClient = class {
+  constructor(baseUrl, token, options = {}) {
+    this.baseUrl = baseUrl;
+    this.token = token;
+    if (!isLoopback(baseUrl)) throw new OpenCodeError("NON_LOOPBACK_UPSTREAM");
+    this.inactivityMs = options.inactivityMs ?? INACTIVITY_MS;
+    this.maxTransferBytes = options.maxTransferBytes ?? MAX_TRANSFER_BYTES;
+  }
+  baseUrl;
+  token;
+  slots = { active: 0, waiters: [] };
+  inactivityMs;
+  maxTransferBytes;
+  /** Hold one of the two global upstream read slots (used by the long-lived SSE stream). */
+  async acquireSlot() {
+    if (this.slots.active >= 2) {
+      await new Promise((resolve) => this.slots.waiters.push(resolve));
+    } else {
+      this.slots.active += 1;
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.slots.active -= 1;
+      const next = this.slots.waiters.shift();
+      if (next) next();
+    };
+  }
+  get(pathWithQuery, signal) {
+    const pathname = new URL(pathWithQuery, this.baseUrl).pathname;
+    if (!ALLOWED.some((re) => re.test(pathname))) {
+      return Promise.reject(new OpenCodeError("ROUTE_NOT_ALLOWED"));
+    }
+    return withSemaphore(this.slots, () => this.fetchJson(pathWithQuery, signal));
+  }
+  async fetchJson(pathWithQuery, externalSignal) {
+    const url = new URL(pathWithQuery, this.baseUrl.replace(/\/+$/, "") + "/");
+    if (!["127.0.0.1", "localhost", "[::1]"].includes(url.hostname)) {
+      throw new OpenCodeError("NON_LOOPBACK_UPSTREAM");
+    }
+    const controller = new AbortController();
+    if (externalSignal) {
+      if (externalSignal.aborted) throw new OpenCodeError("ABORTED");
+      externalSignal.addEventListener("abort", () => controller.abort(), { once: true });
+    }
+    let headerIdle = false;
+    const headerTimer = setTimeout(() => {
+      headerIdle = true;
+      controller.abort();
+    }, this.inactivityMs);
+    let response;
+    try {
+      response = await fetch(url.href, {
+        headers: { Authorization: `Bearer ${this.token}`, Accept: "application/json" },
+        redirect: "error",
+        signal: controller.signal
+      });
+    } catch (error) {
+      if (externalSignal?.aborted) throw new OpenCodeError(TRANSPORT_ERRORS.ABORT);
+      if (headerIdle) throw new OpenCodeError(TRANSPORT_ERRORS.JSON_INACTIVITY);
+      const classified = classifyTransportError(error);
+      if (classified) throw new OpenCodeError(classified);
+      throw error;
+    } finally {
+      clearTimeout(headerTimer);
+    }
+    if (response.status === 401 || response.status === 403) throw new OpenCodeError("PERMISSION_REQUIRED", response.status);
+    if (response.status === 413) throw new OpenCodeError(TRANSPORT_ERRORS.CAP_413, 413);
+    if (response.status === 404) throw new OpenCodeError("NOT_FOUND", 404);
+    if (response.status === 429) throw new OpenCodeError("RATE_LIMITED", 429);
+    if (response.status >= 500) throw new OpenCodeError("SOURCE_UNAVAILABLE", response.status);
+    if (!response.ok) throw new OpenCodeError("REQUEST_FAILED", response.status);
+    let bytes = 0;
+    let idle;
+    let reader;
+    const resetIdle = (reject) => {
+      if (idle) clearTimeout(idle);
+      idle = setTimeout(() => reject(new OpenCodeError(TRANSPORT_ERRORS.JSON_INACTIVITY)), this.inactivityMs);
+    };
+    try {
+      reader = response.body?.getReader();
+      if (!reader) throw new OpenCodeError("EMPTY_RESPONSE");
+      const text = await new Promise((resolve, reject) => {
+        resetIdle(reject);
+        (async () => {
+          const decoder = new TextDecoder();
+          let result = "";
+          for (; ; ) {
+            const { value, done } = await reader.read();
+            if (done) {
+              result += decoder.decode();
+              break;
+            }
+            resetIdle(reject);
+            bytes += value.byteLength;
+            if (bytes > this.maxTransferBytes) {
+              reject(new OpenCodeError(TRANSPORT_ERRORS.TRANSFER_CAP));
+              return;
+            }
+            result += decoder.decode(value, { stream: true });
+          }
+          resolve(result);
+        })().catch((error) => reject(
+          error?.name === "AbortError" ? new OpenCodeError(TRANSPORT_ERRORS.ABORT) : new OpenCodeError(classifyTransportError(error) ?? TRANSPORT_ERRORS.NETWORK)
+        ));
+      });
+      try {
+        return JSON.parse(text);
+      } catch {
+        throw new OpenCodeError(TRANSPORT_ERRORS.INVALID_RESPONSE);
+      }
+    } finally {
+      if (idle) clearTimeout(idle);
+      if (reader) await reader.cancel().catch(() => {
+      });
+    }
+  }
+};
+
 // src/service/migrate.ts
-var SCHEMA_VERSION = 6;
+var SCHEMA_VERSION = 7;
 function migrate(db) {
   const current = Number(db.prepare("PRAGMA user_version").get().user_version);
   if (current > SCHEMA_VERSION) throw new Error("database schema is newer than this build");
@@ -292,6 +505,31 @@ function migrate(db) {
       PRAGMA user_version = 6;
       COMMIT;
     `);
+  }
+  if (current < 7) {
+    db.exec("BEGIN");
+    try {
+      const jobColumns = new Set(db.prepare("PRAGMA table_info(jobs)").all().map((row) => row.name));
+      if (!jobColumns.has("trigger")) db.exec("ALTER TABLE jobs ADD COLUMN trigger TEXT NOT NULL DEFAULT 'manual'");
+      if (!jobColumns.has("sessions_total")) db.exec("ALTER TABLE jobs ADD COLUMN sessions_total INTEGER NOT NULL DEFAULT 0");
+      if (!jobColumns.has("sessions_completed")) db.exec("ALTER TABLE jobs ADD COLUMN sessions_completed INTEGER NOT NULL DEFAULT 0");
+      if (!jobColumns.has("started_at")) db.exec("ALTER TABLE jobs ADD COLUMN started_at INTEGER NOT NULL DEFAULT 0");
+      if (!jobColumns.has("finished_at")) db.exec("ALTER TABLE jobs ADD COLUMN finished_at INTEGER");
+      db.exec("UPDATE jobs SET started_at=updated_at WHERE started_at=0");
+      db.exec("UPDATE jobs SET finished_at=updated_at WHERE state IN ('completed','failed')");
+      db.exec("CREATE INDEX IF NOT EXISTS idx_jobs_lane ON jobs(source_id, session_id, scope, updated_at DESC, job_id DESC)");
+      db.exec("CREATE INDEX IF NOT EXISTS idx_jobs_state ON jobs(source_id, state, updated_at DESC, job_id DESC)");
+      const rows = db.prepare("SELECT job_id, error_class FROM jobs").all();
+      const update = db.prepare("UPDATE jobs SET error_class=? WHERE job_id=?");
+      for (const row of rows) {
+        if (row.error_class) update.run(normalizeErrorClass(row.error_class), row.job_id);
+      }
+      db.exec("PRAGMA user_version = 7");
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
   }
 }
 
@@ -921,35 +1159,70 @@ var Store = class {
   setSettings(value) {
     this.setMeta("settings", JSON.stringify(value));
   }
+  normalizeJobRow(row) {
+    if (!row) return null;
+    return { ...row, error_class: normalizeErrorClass(row.error_class) };
+  }
   saveJob(job) {
-    this.db.prepare(`INSERT INTO jobs(job_id,source_id,session_id,scope,mode,state,current_session,pages_committed,error_class,updated_at)
-      VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(job_id) DO UPDATE SET
+    this.db.prepare(`INSERT INTO jobs(job_id,source_id,session_id,scope,mode,trigger,state,current_session,pages_committed,
+      sessions_total,sessions_completed,error_class,started_at,finished_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(job_id) DO UPDATE SET
       state=excluded.state, current_session=excluded.current_session, pages_committed=excluded.pages_committed,
-      error_class=excluded.error_class, updated_at=excluded.updated_at`).run(
+      sessions_total=excluded.sessions_total, sessions_completed=excluded.sessions_completed,
+      error_class=excluded.error_class, started_at=excluded.started_at, finished_at=excluded.finished_at,
+      updated_at=excluded.updated_at`).run(
       job.jobId,
       this.defaultSourceId(),
       job.sessionId,
       job.scope,
       job.mode,
+      job.trigger ?? "manual",
       job.state,
       job.currentSession,
       job.pagesCommitted,
-      job.errorClass,
+      job.sessionsTotal ?? 0,
+      job.sessionsCompleted ?? 0,
+      normalizeErrorClass(job.errorClass),
+      job.startedAt ?? 0,
+      job.finishedAt ?? null,
       job.updatedAt
     );
   }
   getJob(jobId, sourceId = this.defaultSourceId()) {
-    return this.db.prepare("SELECT * FROM jobs WHERE job_id=? AND source_id=?").get(jobId, sourceId) ?? null;
+    return this.normalizeJobRow(this.db.prepare("SELECT * FROM jobs WHERE job_id=? AND source_id=?").get(jobId, sourceId) ?? null);
+  }
+  /** Bounded projection: SQL returns at most 10 rows plus a separate total. */
+  listJobs(sourceId = this.defaultSourceId(), limit = 10) {
+    const rows = this.db.prepare(`SELECT * FROM jobs WHERE source_id=?
+      ORDER BY CASE WHEN state IN ('queued','running','paused') THEN 0 ELSE 1 END,
+      updated_at DESC, job_id DESC LIMIT ?`).all(sourceId, limit);
+    const totalRow = this.db.prepare("SELECT COUNT(*) AS n FROM jobs WHERE source_id=?").get(sourceId);
+    return { items: rows.map((row) => this.normalizeJobRow(row)), total: Number(totalRow.n) };
+  }
+  /** Bounded latest-job lookup for a session/scope. */
+  getJobsForSession(sessionId, scope, sourceId = this.defaultSourceId(), limit = 10) {
+    const rows = this.db.prepare(`SELECT * FROM jobs WHERE source_id=? AND session_id=? AND scope=?
+      ORDER BY updated_at DESC, job_id DESC LIMIT ?`).all(sourceId, sessionId, scope, limit);
+    return rows.map((row) => this.normalizeJobRow(row));
+  }
+  getCurrentHostSession(sourceId = this.defaultSourceId()) {
+    return this.getMeta(`source_current_host_session:${sourceId}`);
+  }
+  setCurrentHostSession(sessionId, sourceId = this.defaultSourceId()) {
+    const prior = this.getCurrentHostSession(sourceId);
+    if (prior === sessionId) return false;
+    this.setMeta(`source_current_host_session:${sourceId}`, sessionId);
+    return true;
   }
   findJob(sessionId, scope, mode, sourceId = this.defaultSourceId()) {
-    return this.db.prepare("SELECT * FROM jobs WHERE session_id=? AND scope=? AND mode=? AND source_id=? ORDER BY updated_at DESC LIMIT 1").get(sessionId, scope, mode, sourceId) ?? null;
+    return this.normalizeJobRow(this.db.prepare("SELECT * FROM jobs WHERE session_id=? AND scope=? AND mode=? AND source_id=? ORDER BY updated_at DESC, job_id DESC LIMIT 1").get(sessionId, scope, mode, sourceId) ?? null);
   }
   /** Active job for a session/scope, independent of recent/full mode. */
   findActiveJob(sessionId, scope, sourceId = this.defaultSourceId()) {
-    return this.db.prepare("SELECT * FROM jobs WHERE session_id=? AND scope=? AND source_id=? AND state IN ('queued','running','paused') ORDER BY updated_at DESC LIMIT 1").get(sessionId, scope, sourceId) ?? null;
+    return this.normalizeJobRow(this.db.prepare("SELECT * FROM jobs WHERE session_id=? AND scope=? AND source_id=? AND state IN ('queued','running','paused') ORDER BY updated_at DESC, job_id DESC LIMIT 1").get(sessionId, scope, sourceId) ?? null);
   }
   activeJobs(sourceId = this.defaultSourceId()) {
-    return this.db.prepare("SELECT * FROM jobs WHERE source_id=? AND state IN ('queued','running') ORDER BY updated_at DESC").all(sourceId);
+    return this.db.prepare("SELECT * FROM jobs WHERE source_id=? AND state IN ('queued','running') ORDER BY updated_at DESC, job_id DESC").all(sourceId).map((row) => this.normalizeJobRow(row));
   }
   /**
    * Atomically move to a new source namespace. Old rows/jobs/chains stay in the
@@ -1119,189 +1392,6 @@ var Store = class {
   close() {
     this.checkpoint();
     this.db.close();
-  }
-};
-
-// src/service/opencode.ts
-var MAX_TRANSFER_BYTES = 8e6;
-var INACTIVITY_MS = 2e4;
-var ALLOWED = [
-  /^\/api\/session$/,
-  /^\/api\/session\/active$/,
-  /^\/api\/session\/[^/]+$/,
-  /^\/api\/session\/[^/]+\/message$/,
-  /^\/api\/session\/[^/]+\/message\/[^/]+$/,
-  /^\/api\/project$/
-];
-var TRANSPORT_ERRORS = {
-  PERMISSION: "PERMISSION_REQUIRED",
-  CAP_413: "CAP_EXCEEDED",
-  TRANSFER_CAP: "TRANSFER_CAP_EXCEEDED",
-  JSON_INACTIVITY: "JSON_INACTIVITY",
-  SSE_HEADER_INACTIVITY: "SSE_HEADER_INACTIVITY",
-  SSE_INACTIVITY: "SSE_INACTIVITY",
-  ABORT: "ABORTED",
-  REDIRECT: "REDIRECT_REFUSED",
-  NETWORK: "NETWORK_ERROR",
-  INVALID_RESPONSE: "INVALID_RESPONSE"
-};
-function classifyTransportError(error) {
-  const e = error;
-  if (e?.name === "AbortError" || e?.code === "ABORT_ERR" || e?.cause?.code === "ABORT_ERR") {
-    return TRANSPORT_ERRORS.ABORT;
-  }
-  const code = e?.cause?.code ?? e?.code ?? "";
-  const causeText = `${e?.cause?.message ?? ""} ${e?.message ?? ""}`;
-  if (["ERR_TOO_MANY_REDIRECTS", "ERR_REDIRECT", "ERR_UNSAFE_REDIRECT", "UND_ERR_REDIRECT"].includes(code) || /redirect/i.test(causeText)) {
-    return TRANSPORT_ERRORS.REDIRECT;
-  }
-  if (error instanceof TypeError) return TRANSPORT_ERRORS.NETWORK;
-  return null;
-}
-var OpenCodeError = class extends Error {
-  constructor(code, status = null) {
-    super(code);
-    this.code = code;
-    this.status = status;
-  }
-  code;
-  status;
-};
-async function withSemaphore(slots, task) {
-  const acquire = async () => {
-    if (slots.active < 2) {
-      slots.active += 1;
-      return;
-    }
-    await new Promise((resolve) => slots.waiters.push(resolve));
-    slots.active += 1;
-  };
-  await acquire();
-  try {
-    return await task();
-  } finally {
-    slots.active -= 1;
-    const next = slots.waiters.shift();
-    if (next) next();
-  }
-}
-var OpenCodeClient = class {
-  constructor(baseUrl, token, options = {}) {
-    this.baseUrl = baseUrl;
-    this.token = token;
-    if (!isLoopback(baseUrl)) throw new OpenCodeError("NON_LOOPBACK_UPSTREAM");
-    this.inactivityMs = options.inactivityMs ?? INACTIVITY_MS;
-    this.maxTransferBytes = options.maxTransferBytes ?? MAX_TRANSFER_BYTES;
-  }
-  baseUrl;
-  token;
-  slots = { active: 0, waiters: [] };
-  inactivityMs;
-  maxTransferBytes;
-  /** Hold one of the two global upstream read slots (used by the long-lived SSE stream). */
-  async acquireSlot() {
-    if (this.slots.active >= 2) {
-      await new Promise((resolve) => this.slots.waiters.push(resolve));
-    } else {
-      this.slots.active += 1;
-    }
-    let released = false;
-    return () => {
-      if (released) return;
-      released = true;
-      this.slots.active -= 1;
-      const next = this.slots.waiters.shift();
-      if (next) next();
-    };
-  }
-  get(pathWithQuery, signal) {
-    const pathname = new URL(pathWithQuery, this.baseUrl).pathname;
-    if (!ALLOWED.some((re) => re.test(pathname))) {
-      return Promise.reject(new OpenCodeError("ROUTE_NOT_ALLOWED"));
-    }
-    return withSemaphore(this.slots, () => this.fetchJson(pathWithQuery, signal));
-  }
-  async fetchJson(pathWithQuery, externalSignal) {
-    const url = new URL(pathWithQuery, this.baseUrl.replace(/\/+$/, "") + "/");
-    if (!["127.0.0.1", "localhost", "[::1]"].includes(url.hostname)) {
-      throw new OpenCodeError("NON_LOOPBACK_UPSTREAM");
-    }
-    const controller = new AbortController();
-    if (externalSignal) {
-      if (externalSignal.aborted) throw new OpenCodeError("ABORTED");
-      externalSignal.addEventListener("abort", () => controller.abort(), { once: true });
-    }
-    let headerIdle = false;
-    const headerTimer = setTimeout(() => {
-      headerIdle = true;
-      controller.abort();
-    }, this.inactivityMs);
-    let response;
-    try {
-      response = await fetch(url.href, {
-        headers: { Authorization: `Bearer ${this.token}`, Accept: "application/json" },
-        redirect: "error",
-        signal: controller.signal
-      });
-    } catch (error) {
-      if (externalSignal?.aborted) throw new OpenCodeError(TRANSPORT_ERRORS.ABORT);
-      if (headerIdle) throw new OpenCodeError(TRANSPORT_ERRORS.JSON_INACTIVITY);
-      const classified = classifyTransportError(error);
-      if (classified) throw new OpenCodeError(classified);
-      throw error;
-    } finally {
-      clearTimeout(headerTimer);
-    }
-    if (response.status === 401 || response.status === 403) throw new OpenCodeError("PERMISSION_REQUIRED", response.status);
-    if (response.status === 413) throw new OpenCodeError(TRANSPORT_ERRORS.CAP_413, 413);
-    if (response.status === 404) throw new OpenCodeError("NOT_FOUND", 404);
-    if (response.status === 429) throw new OpenCodeError("RATE_LIMITED", 429);
-    if (response.status >= 500) throw new OpenCodeError("SOURCE_UNAVAILABLE", response.status);
-    if (!response.ok) throw new OpenCodeError("REQUEST_FAILED", response.status);
-    let bytes = 0;
-    let idle;
-    let reader;
-    const resetIdle = (reject) => {
-      if (idle) clearTimeout(idle);
-      idle = setTimeout(() => reject(new OpenCodeError(TRANSPORT_ERRORS.JSON_INACTIVITY)), this.inactivityMs);
-    };
-    try {
-      reader = response.body?.getReader();
-      if (!reader) throw new OpenCodeError("EMPTY_RESPONSE");
-      const text = await new Promise((resolve, reject) => {
-        resetIdle(reject);
-        (async () => {
-          const decoder = new TextDecoder();
-          let result = "";
-          for (; ; ) {
-            const { value, done } = await reader.read();
-            if (done) {
-              result += decoder.decode();
-              break;
-            }
-            resetIdle(reject);
-            bytes += value.byteLength;
-            if (bytes > this.maxTransferBytes) {
-              reject(new OpenCodeError(TRANSPORT_ERRORS.TRANSFER_CAP));
-              return;
-            }
-            result += decoder.decode(value, { stream: true });
-          }
-          resolve(result);
-        })().catch((error) => reject(
-          error?.name === "AbortError" ? new OpenCodeError(TRANSPORT_ERRORS.ABORT) : new OpenCodeError(classifyTransportError(error) ?? TRANSPORT_ERRORS.NETWORK)
-        ));
-      });
-      try {
-        return JSON.parse(text);
-      } catch {
-        throw new OpenCodeError(TRANSPORT_ERRORS.INVALID_RESPONSE);
-      }
-    } finally {
-      if (idle) clearTimeout(idle);
-      if (reader) await reader.cancel().catch(() => {
-      });
-    }
   }
 };
 
@@ -1516,8 +1606,12 @@ function normalizeSession(value) {
     parentId: strOrNull(s.parentID),
     projectId: strOrNull(s.projectID),
     createdAt: intOrNull(obj(s.time).created),
-    activityAt: intOrNull(obj(s.time).updated),
-    archived: s.archived === true ? 1 : 0,
+    // Activity is derived only from allowlisted lifecycle events; never from
+    // time.updated (which may be a metadata refresh).
+    activityAt: null,
+    // Floor dialect: archived:boolean. 2.8 dialect: time.archived finite
+    // timestamp (including 0). time.updated is never archive/activity time.
+    archived: s.archived === true || intOrNull(obj(s.time).archived) !== null ? 1 : 0,
     costUsd: intOrNull(s.cost),
     tokens,
     // A missing time.updated is unknown, not "now"; never fabricate timestamps.
@@ -1665,6 +1759,62 @@ function sessionSnapshot(info) {
   };
 }
 
+// src/service/decode.ts
+function isPlainObject(value) {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+var invalid = () => {
+  throw new OpenCodeError(TRANSPORT_ERRORS.INVALID_RESPONSE);
+};
+var nonEmptyId = (value) => typeof value === "string" && value.length > 0;
+function decodeSessionDetail(payload, expectedSessionId) {
+  if (!isPlainObject(payload)) return invalid();
+  if (Object.prototype.hasOwnProperty.call(payload, "data")) {
+    const data = payload.data;
+    if (!isPlainObject(data) || !nonEmptyId(data.id) || data.id !== expectedSessionId) return invalid();
+    return data;
+  }
+  if (!nonEmptyId(payload.id) || payload.id !== expectedSessionId) return invalid();
+  return payload;
+}
+function decodeSessionPage(payload) {
+  if (!isPlainObject(payload) || !Array.isArray(payload.data) || !isPlainObject(payload.cursor)) return invalid();
+  const next = payload.cursor.next;
+  const previous = payload.cursor.previous;
+  if (!(next === null || typeof next === "string")) return invalid();
+  if (previous !== void 0 && !(previous === null || typeof previous === "string")) return invalid();
+  for (const item of payload.data) {
+    if (!isPlainObject(item) || !nonEmptyId(item.id)) return invalid();
+  }
+  return { items: payload.data, nextCursor: next };
+}
+function decodeMessageDetail(payload, expectedMessageId) {
+  if (!isPlainObject(payload)) return invalid();
+  if (Object.prototype.hasOwnProperty.call(payload, "data")) {
+    const data = payload.data;
+    if (!isPlainObject(data) || !nonEmptyId(data.id) || data.id !== expectedMessageId) return invalid();
+    return data;
+  }
+  if (!nonEmptyId(payload.id) || payload.id !== expectedMessageId) return invalid();
+  return payload;
+}
+function decodeMessagePage(payload) {
+  if (!isPlainObject(payload) || !Array.isArray(payload.data) || !isPlainObject(payload.cursor)) return invalid();
+  const next = payload.cursor.next;
+  const previous = payload.cursor.previous;
+  if (!(next === null || typeof next === "string")) return invalid();
+  if (previous !== void 0 && !(previous === null || typeof previous === "string")) return invalid();
+  for (const row of payload.data) {
+    if (!isPlainObject(row)) return invalid();
+    const info = Object.prototype.hasOwnProperty.call(row, "info") ? row.info : void 0;
+    const id = info !== void 0 ? isPlainObject(info) ? info.id : void 0 : row.id;
+    if (!nonEmptyId(id)) return invalid();
+  }
+  return { data: payload.data, cursor: { next, ...previous !== void 0 ? { previous } : {} } };
+}
+
 // src/service/live.ts
 var fallbackLocalNonce = 0;
 var MAX_COMPLETED_READS = 512;
@@ -1757,6 +1907,8 @@ var LiveCapture = class {
   }
   backoff = [1e3, 2e3, 4e3, 8e3, 3e4];
   firstCommitSeen = false;
+  /** Set only by the shared generation-checked resolution routine. */
+  sourceResolutionGeneration = null;
   streamReady = false;
   resyncComplete = false;
   watched = /* @__PURE__ */ new Map();
@@ -1787,7 +1939,11 @@ var LiveCapture = class {
   }
   /** Explicit readiness gate: live requires an established stream AND completed resync. */
   get readyForLive() {
-    return this.running && this.streamReady && this.resyncComplete && this.firstCommitSeen;
+    return this.running && this.sourceResolutionGeneration === this.source.capture() && this.streamReady && this.resyncComplete && this.resyncRequired.size === 0 && !this.source.readBlocked && !this.historyOnly;
+  }
+  /** Called only by the shared resolution routine after a current-generation success. */
+  setSourceResolutionGeneration(generation) {
+    this.sourceResolutionGeneration = generation;
   }
   get queueDepth() {
     return this.dirty.size;
@@ -1842,6 +1998,7 @@ var LiveCapture = class {
     this.streamReady = false;
     this.resyncComplete = false;
     this.firstCommitSeen = false;
+    this.sourceResolutionGeneration = null;
     if (this.safetyTimer) clearInterval(this.safetyTimer);
     this.safetyTimer = null;
     for (const timer of this.reconnectTimers) clearTimeout(timer);
@@ -1884,6 +2041,7 @@ var LiveCapture = class {
     this.lastEventAt = null;
     this.eventGapCount = 0;
     this.firstCommitSeen = false;
+    this.sourceResolutionGeneration = null;
     this.retries = 0;
   }
   completeInitialResync() {
@@ -1895,17 +2053,25 @@ var LiveCapture = class {
     this.dirty.delete(sessionId);
     this.resyncRetryCounts.delete(sessionId);
   }
+  /** Ordinary commits may clear the dirty flag, never resync ownership. */
+  markProcessed(sessionId) {
+    this.dirty.delete(sessionId);
+    this.resyncRetryCounts.delete(sessionId);
+  }
   emitState() {
     if (!this.running) return;
     if (this.historyOnly) this.hooks.onCaptureState?.("history_only");
     else if (!this.resyncComplete && !this.streamReady) this.hooks.onCaptureState?.("reconnecting");
-    else if (!this.resyncComplete || !this.streamReady || !this.firstCommitSeen) this.hooks.onCaptureState?.("catching_up");
+    else if (!this.readyForLive) this.hooks.onCaptureState?.("catching_up");
     else this.hooks.onCaptureState?.("live");
   }
   resetAfterClear() {
     this.streamReady = false;
     this.resyncComplete = false;
     this.firstCommitSeen = false;
+    this.historyOnly = false;
+    this.filterTypes = [...FILTER_TYPES];
+    this.sourceResolutionGeneration = null;
     this.completedReads.clear();
     this.inFlight.clear();
     this.dirty.clear();
@@ -1963,6 +2129,11 @@ var LiveCapture = class {
         clearTimeout(headerTimer);
       }
     };
+    const unsupportedStream = () => {
+      this.historyOnly = true;
+      this.streamReady = false;
+      this.hooks.onCaptureState?.("history_only");
+    };
     try {
       let response = await openStream(this.filterTypes);
       if (response.status === 401 || response.status === 403) {
@@ -1970,7 +2141,11 @@ var LiveCapture = class {
         this.hooks.onPermissionRequired?.("permission_required");
         return;
       }
-      if (response.status === 400 && this.filterTypes !== FALLBACK_TYPES) {
+      if (response.status === 404 || response.status === 405 || response.status === 501) {
+        unsupportedStream();
+        return;
+      }
+      if (response.status === 400 && this.filterTypes.join(",") !== FALLBACK_TYPES.join(",")) {
         this.filterTypes = [...FALLBACK_TYPES];
         response = await openStream(this.filterTypes);
         if (response.status === 401 || response.status === 403) {
@@ -1978,10 +2153,17 @@ var LiveCapture = class {
           this.hooks.onPermissionRequired?.("permission_required");
           return;
         }
+        if (response.status === 404 || response.status === 405 || response.status === 501) {
+          unsupportedStream();
+          return;
+        }
       }
       if (response.status === 400) {
-        this.historyOnly = true;
-        this.hooks.onCaptureState?.("history_only");
+        unsupportedStream();
+        return;
+      }
+      if (response.status === 404 || response.status === 405 || response.status === 501) {
+        unsupportedStream();
         return;
       }
       if (!response.ok) throw new OpenCodeError(`SSE_${response.status}`);
@@ -2042,11 +2224,18 @@ var LiveCapture = class {
     this.eventGapCount += 1;
     this.readAbort?.abort();
     this.readAbort = null;
-    if (typeof this.source.bump === "function") this.source.bump();
+    try {
+      if (typeof this.source.bump === "function") this.source.bump();
+    } catch {
+      return;
+    }
     this.streamReady = false;
     this.resyncComplete = false;
     this.emitState();
     await new Promise((resolve) => setTimeout(resolve, 100));
+    if (this.hooks.onReconnectResolve && !await this.hooks.onReconnectResolve()) {
+      return;
+    }
     for (const sessionId of this.watched.keys()) this.resyncRequired.add(sessionId);
     for (const sessionId of this.dirty) this.resyncRequired.add(sessionId);
     const captured = this.source.capture();
@@ -2102,9 +2291,9 @@ var LiveCapture = class {
       for (; ; ) {
         if (this.source.readBlocked) return false;
         const route = cursor ? `/api/session/${encodeURIComponent(sessionId)}/message?cursor=${encodeURIComponent(cursor)}&limit=50` : `/api/session/${encodeURIComponent(sessionId)}/message?order=desc&limit=50`;
-        const result = await this.client.get(route, signal);
+        const result = decodeMessagePage(await this.client.get(route, signal));
         if (!this.source.isValid(generation)) return false;
-        const rows = Array.isArray(result?.data) ? result.data : [];
+        const rows = result.data;
         const extracted = [];
         let reachedKnownBoundary = false;
         for (const value of rows) {
@@ -2227,7 +2416,7 @@ var LiveCapture = class {
     try {
       const payload = await this.client.get(`/api/session/${encodeURIComponent(sessionId)}`, this.readAbort?.signal);
       if (!this.source.isValid(captured) || !this.source.isValid(generation)) return;
-      const info = normalizeSession(payload);
+      const info = normalizeSession(decodeSessionDetail(payload, sessionId));
       if (!info) return;
       const snapshot = sessionSnapshot(info);
       if (!snapshot) return;
@@ -2342,7 +2531,7 @@ var LiveCapture = class {
           () => this.source.capture()
         );
         if (!committed) return;
-        this.markResynced(sessionId);
+        this.markProcessed(sessionId);
         this.markReadCompleted(dedupeKey);
         if (!this.firstCommitSeen) {
           this.firstCommitSeen = true;
@@ -2465,7 +2654,7 @@ var LiveCapture = class {
     const stale = () => typeof this.source.isValid === "function" && !this.source.isValid(generation) || !!this.source.sourceId && !!sourceId && this.source.sourceId !== sourceId;
     try {
       const single = await this.client.get(`/api/session/${encodeURIComponent(sessionId)}/message/${encodeURIComponent(messageId)}`, this.readAbort?.signal);
-      return stale() ? null : single;
+      return stale() ? null : decodeMessageDetail(single, messageId);
     } catch (error) {
       if (this.handlePermission(error)) return null;
       const code = error?.code;
@@ -2479,9 +2668,9 @@ var LiveCapture = class {
           const seenCursors = /* @__PURE__ */ new Set();
           for (; ; ) {
             const route = cursor ? `/api/session/${encodeURIComponent(sessionId)}/message?cursor=${encodeURIComponent(cursor)}&limit=${limit}` : `/api/session/${encodeURIComponent(sessionId)}/message?order=desc&limit=${limit}`;
-            const result = await this.client.get(route, this.readAbort?.signal);
+            const result = decodeMessagePage(await this.client.get(route, this.readAbort?.signal));
             if (stale()) return null;
-            const rows = Array.isArray(result?.data) ? result.data : [];
+            const rows = result.data;
             const found = rows.find((row) => {
               const value = row;
               return value?.id === messageId || value?.info?.id === messageId;
@@ -2546,7 +2735,7 @@ var Reconciler = class {
       const payload = await this.client.get(`/api/session/${encodeURIComponent(sessionId)}`);
       if (!this.source.isValid(generation)) return;
       const current = this.source.capture();
-      const info = normalizeSession(payload);
+      const info = normalizeSession(decodeSessionDetail(payload, sessionId));
       if (!info) return;
       const snapshot = sessionSnapshot(info);
       if (!snapshot) return;
@@ -2855,22 +3044,30 @@ function collectTree(selectedId, nodes, includeArchived) {
 }
 
 // src/service/backfill.ts
+var isCapError = (code) => code === "CAP_EXCEEDED" || code === "TRANSFER_CAP_EXCEEDED";
+var failure = (code) => Object.assign(new Error(code), { code });
 var Backfill = class {
   constructor(client, store, source, onChanged, onPermissionRequired = () => {
-  }) {
+  }, dirtySessions = () => []) {
     this.client = client;
     this.store = store;
     this.source = source;
     this.onChanged = onChanged;
     this.onPermissionRequired = onPermissionRequired;
+    this.dirtySessions = dirtySessions;
   }
   client;
   store;
   source;
   onChanged;
   onPermissionRequired;
+  dirtySessions;
   cancelled = /* @__PURE__ */ new Set();
   leases = /* @__PURE__ */ new Map();
+  activeRuns = /* @__PURE__ */ new Set();
+  tokens = /* @__PURE__ */ new Map();
+  lanes = /* @__PURE__ */ new Map();
+  ancestorErrors = /* @__PURE__ */ new Map();
   PAGE_YIELD_MS = 100;
   get settings() {
     return this.store.getSettings({ retentionDays: 90, includeArchived: false, backfillLimit: 50 });
@@ -2881,6 +3078,11 @@ var Backfill = class {
   getJob(jobId) {
     return this.toJob(this.store.getJob(jobId));
   }
+  findJobForSession(sessionId, scope) {
+    const rows = this.store.getJobsForSession(sessionId, scope);
+    const active = rows.find((row) => ["queued", "running", "paused"].includes(row.state));
+    return this.toJob(active ?? rows[0] ?? null);
+  }
   toJob(row) {
     if (!row) return null;
     return {
@@ -2888,77 +3090,21 @@ var Backfill = class {
       sessionId: row.session_id,
       scope: row.scope,
       mode: row.mode,
+      trigger: row.trigger ?? "manual",
       state: row.state,
       currentSession: row.current_session ?? null,
-      pagesCommitted: Number(row.pages_committed),
-      errorClass: row.error_class ?? null,
-      updatedAt: Number(row.updated_at)
+      pagesCommitted: Number(row.pages_committed ?? 0),
+      sessionsTotal: Number(row.sessions_total ?? 0),
+      sessionsCompleted: Number(row.sessions_completed ?? 0),
+      errorClass: normalizeErrorClass(row.error_class),
+      startedAt: Number(row.started_at ?? 0),
+      finishedAt: row.finished_at ?? null,
+      updatedAt: Number(row.updated_at ?? 0)
     };
-  }
-  activeRuns = /* @__PURE__ */ new Set();
-  start(sessionId, scope, mode) {
-    const existing = this.store.findActiveJob(sessionId, scope);
-    if (existing) {
-      if (this.activeRuns.has(existing.job_id)) {
-        return { jobId: existing.job_id, resumed: true };
-      }
-      if (existing.state === "paused") {
-        this.cancelled.delete(existing.job_id);
-        this.save({ ...this.fromRow(existing), state: "queued", errorClass: null, updatedAt: Date.now() });
-      }
-      const job2 = this.fromRow(this.store.getJob(existing.job_id));
-      void this.run(job2.jobId);
-      return { jobId: job2.jobId, resumed: true };
-    }
-    const job = {
-      jobId: (0, import_node_crypto4.randomUUID)(),
-      sessionId,
-      scope,
-      mode,
-      state: "queued",
-      currentSession: null,
-      pagesCommitted: 0,
-      errorClass: null,
-      updatedAt: Date.now()
-    };
-    this.save(job);
-    void this.run(job.jobId);
-    return { jobId: job.jobId, resumed: false };
-  }
-  cancel(sessionId, scope) {
-    const row = this.store.findActiveJob(sessionId, scope);
-    if (!row || !["queued", "running"].includes(row.state)) return false;
-    this.cancelled.add(row.job_id);
-    const job = this.fromRow(row);
-    this.save({ ...job, state: "paused", updatedAt: Date.now() });
-    return true;
-  }
-  /** Retire active runners so a clear cannot be repopulated by an in-flight job. */
-  cancelAll() {
-    const rows = this.store.activeJobs();
-    for (const row of rows) this.cancelled.add(row.job_id);
-    return rows.length;
-  }
-  resumeOnStartup() {
-    const now = Date.now();
-    for (const row of this.store.activeJobs()) {
-      if (now - Number(row.updated_at) > 10 * 6e4) continue;
-      this.save({ ...this.fromRow(row), state: "queued" });
-      void this.run(row.job_id);
-    }
   }
   fromRow(row) {
-    return {
-      jobId: row.job_id,
-      sessionId: row.session_id,
-      scope: row.scope,
-      mode: row.mode,
-      state: row.state,
-      currentSession: row.current_session ?? null,
-      pagesCommitted: Number(row.pages_committed),
-      errorClass: row.error_class ?? null,
-      updatedAt: Number(row.updated_at)
-    };
+    const dto = this.toJob(row);
+    return { ...dto };
   }
   save(job) {
     this.store.saveJob(job);
@@ -2967,208 +3113,611 @@ var Backfill = class {
     const row = this.store.getJob(jobId);
     return row ? this.fromRow(row) : null;
   }
-  async run(jobId) {
-    if (this.activeRuns.has(jobId)) return;
-    this.activeRuns.add(jobId);
-    const initialRow = this.store.getJob(jobId);
-    if (!initialRow) {
-      this.activeRuns.delete(jobId);
-      return;
-    }
-    const job = this.fromRow(initialRow);
-    if (job.state === "completed" || this.cancelled.has(jobId)) {
-      this.activeRuns.delete(jobId);
-      return;
-    }
-    this.save({ ...job, state: "running", updatedAt: Date.now() });
-    const generation = this.source.capture();
-    try {
-      const nodes = await this.discover(job.sessionId, generation, () => this.cancelled.has(jobId));
-      if (!this.source.isValid(generation)) throw Object.assign(new Error("stale batch"), { code: "STALE_BATCH" });
-      let members = this.resolveMembers(job.sessionId, job.scope, nodes);
-      let pages = job.pagesCommitted;
-      for (const sessionId of members) {
-        if (this.cancelled.has(jobId)) break;
-        if (!this.source.isValid(generation)) throw Object.assign(new Error("stale batch"), { code: "STALE_BATCH" });
-        const liveJob = this.currentJob(jobId);
-        if (!liveJob) return;
-        this.save({ ...liveJob, currentSession: sessionId, pagesCommitted: pages, updatedAt: Date.now() });
-        pages += await this.backfillSession(sessionId, job.mode, generation, () => this.cancelled.has(jobId));
-      }
-      if (this.cancelled.has(jobId)) {
-        const paused = this.currentJob(jobId);
-        if (paused) this.save({ ...paused, pagesCommitted: pages, updatedAt: Date.now() });
-        return;
-      }
-      let descendantsChanged = false;
-      if (job.scope === "tree") {
-        const latest = await this.discover(job.sessionId, generation, () => this.cancelled.has(jobId));
-        const beforeIds = new Set(nodes.map((node) => node.id));
-        const afterIds = new Set(latest.map((node) => node.id));
-        const beforeParents = new Map(nodes.map((node) => [node.id, node.parentId ?? null]));
-        const afterParents = new Map(latest.map((node) => [node.id, node.parentId ?? null]));
-        descendantsChanged = beforeIds.size !== afterIds.size || [...afterIds].some((id) => !beforeIds.has(id)) || [...afterIds].some((id) => beforeParents.get(id) !== afterParents.get(id));
-        const newChildren = [...afterIds].filter((id) => !beforeIds.has(id));
-        for (const id of newChildren) pages += await this.backfillSession(id, job.mode, generation, () => this.cancelled.has(jobId));
-        members = this.resolveMembers(job.sessionId, job.scope, latest);
-      }
-      const chainsComplete = job.mode === "full" && members.length > 0 && members.every((id) => {
-        const chain = this.store.getChain(id, "messages:full");
-        return !!chain && !!chain.complete && this.store.sessionSnapshot(id)?.historyState === "complete";
-      });
-      const complete = chainsComplete && !descendantsChanged;
-      await new Promise((resolve) => setTimeout(resolve, this.PAGE_YIELD_MS));
-      if (!this.source.isValid(generation)) throw Object.assign(new Error("stale batch"), { code: "STALE_BATCH" });
-      const finalJob = this.currentJob(jobId);
-      if (!finalJob || this.cancelled.has(jobId)) return;
-      this.save({ ...finalJob, state: complete ? "completed" : "paused", pagesCommitted: pages, errorClass: null, updatedAt: Date.now() });
-    } catch (error) {
-      const code = error?.code ?? "BACKFILL_FAILED";
-      if (code === "PERMISSION_REQUIRED") {
-        this.source.blockReads();
-        this.onPermissionRequired();
-      }
-      const current = this.currentJob(jobId);
-      if (current) this.save({ ...current, state: "failed", errorClass: code, updatedAt: Date.now() });
-    } finally {
-      this.activeRuns.delete(jobId);
-    }
+  laneKey(sessionId, scope) {
+    return `${this.source.sourceId}|${sessionId}|${scope}`;
   }
-  async backfillSession(sessionId, mode, generation, isCancelled = () => false) {
-    if (this.source.readBlocked) {
-      throw Object.assign(new Error("permission_required"), { code: "PERMISSION_REQUIRED" });
-    }
-    const initialLimit = Math.max(1, Math.min(100, this.settings.backfillLimit));
-    let limit = initialLimit;
-    const chainId = `messages:${mode}`;
-    let chain = this.store.getChain(sessionId, chainId);
-    if (chain?.complete) return 0;
-    let pages = 0;
-    let firstIds = [];
-    if (chain?.filtersJson) {
+  /** Serialize all work for one source/session/scope lane. */
+  queueRun(jobId, job) {
+    const key = this.laneKey(job.sessionId, job.scope);
+    const prior = this.lanes.get(key) ?? Promise.resolve();
+    const task = prior.catch(() => {
+    }).then(() => this.run(jobId));
+    this.lanes.set(key, task);
+    void task.finally(() => {
+      if (this.lanes.get(key) === task) this.lanes.delete(key);
+    });
+  }
+  token(jobId) {
+    const value = {};
+    this.tokens.set(jobId, value);
+    return value;
+  }
+  valid(jobId, token, generation) {
+    return this.tokens.get(jobId) === token && !this.cancelled.has(jobId) && this.source.isValid(generation) && !this.source.readBlocked;
+  }
+  /** False only for an owner-owned cancel/supersede; generation/read failures throw. */
+  assertLive(jobId, token, generation) {
+    if (this.tokens.get(jobId) !== token || this.cancelled.has(jobId)) return false;
+    if (!this.source.isValid(generation)) throw failure("STALE_BATCH");
+    if (this.source.readBlocked) throw failure("PERMISSION_REQUIRED");
+    return true;
+  }
+  /** Every write goes through this guard: an invalidated runner writes nothing. */
+  saveIfLive(jobId, token, generation, patch) {
+    if (!this.valid(jobId, token, generation)) return false;
+    return this.saveOwned(jobId, token, patch);
+  }
+  /** Persist progress immediately after a successful page (cancel-safe). */
+  recordPage(jobId, token) {
+    const current = this.currentJob(jobId);
+    if (current) this.saveOwned(jobId, token, { pagesCommitted: current.pagesCommitted + 1, updatedAt: Date.now() });
+  }
+  /** Terminal/failure persistence after a source error: still token/cancel guarded. */
+  saveOwned(jobId, token, patch) {
+    if (this.tokens.get(jobId) !== token || this.cancelled.has(jobId)) return false;
+    const current = this.currentJob(jobId);
+    if (!current) return false;
+    this.save({ ...current, ...patch });
+    return true;
+  }
+  nonceChainId(jobId) {
+    return `recent-attempt:${jobId}`;
+  }
+  /** Durable attempt nonce, independent of the JobDTO timestamps. */
+  storedAttemptNonce(sessionId, jobId) {
+    const entry = this.store.getChain(sessionId, this.nonceChainId(jobId));
+    if (entry) {
       try {
-        firstIds = JSON.parse(chain.filtersJson).headIds ?? [];
+        const value = JSON.parse(entry.filtersJson ?? "{}");
+        if (typeof value.nonce === "string" && value.nonce) return value.nonce;
       } catch {
       }
     }
-    let headCaptured = firstIds.length > 0;
-    const seenCursors = /* @__PURE__ */ new Set();
-    if (chain?.cursor) seenCursors.add(chain.cursor);
-    for (; ; ) {
-      if (isCancelled()) break;
-      if (this.source.readBlocked) {
-        throw Object.assign(new Error("permission_required"), { code: "PERMISSION_REQUIRED" });
-      }
-      const route = chain?.cursor ? `/api/session/${encodeURIComponent(sessionId)}/message?cursor=${encodeURIComponent(chain.cursor)}&limit=${limit}` : `/api/session/${encodeURIComponent(sessionId)}/message?order=desc&limit=${limit}`;
-      const captured = this.source.capture();
-      let response;
+    const chain = this.store.getChain(sessionId, "messages:recent");
+    if (chain) {
       try {
-        response = await this.client.get(route);
-      } catch (error) {
-        const code = error?.code;
-        if (code === "CAP_EXCEEDED" || code === "TRANSFER_CAP_EXCEEDED" || error?.status === 413) {
-          if (!this.source.isValid(captured) || !this.source.isValid(generation)) {
-            throw Object.assign(new Error("stale batch"), { code: "STALE_BATCH" });
+        const owner = String(JSON.parse(chain.filtersJson ?? "{}").recentOwner ?? "");
+        const prefix = `${jobId}:`;
+        if (owner.startsWith(prefix)) return owner.slice(prefix.length);
+      } catch {
+      }
+    }
+    return null;
+  }
+  rotateAttemptNonce(sessionId, jobId) {
+    const nonce = (0, import_node_crypto4.randomUUID)();
+    this.store.saveChain({
+      sessionId,
+      chainId: this.nonceChainId(jobId),
+      cursor: null,
+      filtersJson: JSON.stringify({ nonce }),
+      complete: true,
+      updatedAt: Date.now()
+    });
+    return nonce;
+  }
+  ensureAttemptNonce(sessionId, jobId) {
+    return this.storedAttemptNonce(sessionId, jobId) ?? this.rotateAttemptNonce(sessionId, jobId);
+  }
+  /** Durable owner token: a job/attempt only reuses chains it wrote itself. */
+  recentOwner(jobId, nonce) {
+    return `${jobId}:${nonce}`;
+  }
+  modeChainComplete(id, mode, owner) {
+    const chain = this.store.getChain(id, mode === "recent" ? "messages:recent" : "messages:full");
+    if (!chain || chain.cursor !== null || Number(chain.complete) !== 1) return false;
+    if (mode === "full") return this.store.sessionSnapshot(id)?.historyState === "complete";
+    let filters = {};
+    try {
+      filters = JSON.parse(chain.filtersJson ?? "{}");
+    } catch {
+    }
+    if (filters.recentOnePage !== true || filters.sourceGeneration !== this.source.capture()) return false;
+    return owner === void 0 || filters.recentOwner === owner;
+  }
+  /** Reconstruct finished members from mode-specific chains, never replaying a persisted count. */
+  completedMembers(members, mode, owner) {
+    return members.filter((id) => this.modeChainComplete(id, mode, owner)).length;
+  }
+  /** One pause checkpoint across all members: reopen the chain and force partial history. */
+  reopenFullMember(id) {
+    const chain = this.store.getChain(id, "messages:full");
+    if (chain) this.store.saveChain({
+      sessionId: id,
+      chainId: "messages:full",
+      cursor: chain.cursor,
+      filtersJson: chain.filtersJson ?? "{}",
+      complete: false,
+      updatedAt: Date.now()
+    });
+    this.store.setSessionHistoryState(this.source.sourceId, id, false);
+  }
+  start(sessionId, scope, mode, trigger = "manual") {
+    let existing = this.store.findActiveJob(sessionId, scope);
+    if (existing) {
+      const job2 = this.fromRow(existing);
+      if (mode === "full" && job2.mode === "recent") {
+        this.supersedeRecent(sessionId, scope);
+        existing = null;
+      } else {
+        if (mode === "recent" && job2.mode === "full") return { jobId: job2.jobId, resumed: true };
+        if (job2.state === "paused") {
+          this.tokens.delete(job2.jobId);
+          this.cancelled.delete(job2.jobId);
+          if (job2.errorClass === "SUPERSEDED_BY_FULL") this.rotateAttemptNonce(job2.sessionId, job2.jobId);
+          this.save({ ...job2, state: "queued", errorClass: null, updatedAt: Date.now() });
+          this.queueRun(job2.jobId, this.currentJob(job2.jobId) ?? job2);
+          return { jobId: job2.jobId, resumed: true };
+        }
+        const laneKey = this.laneKey(job2.sessionId, job2.scope);
+        if (this.lanes.has(laneKey) || this.activeRuns.has(job2.jobId)) {
+          return { jobId: job2.jobId, resumed: true };
+        }
+        return { jobId: job2.jobId, resumed: true };
+      }
+    }
+    if (mode === "recent") {
+      const completed = this.completedRecent(sessionId);
+      if (completed && trigger === "panel-open") {
+        return { jobId: completed.jobId, resumed: true };
+      }
+      this.store.deleteChain(sessionId, "messages:recent");
+    }
+    const job = {
+      jobId: (0, import_node_crypto4.randomUUID)(),
+      sessionId,
+      scope,
+      mode,
+      trigger,
+      state: "queued",
+      currentSession: null,
+      pagesCommitted: 0,
+      sessionsTotal: 0,
+      sessionsCompleted: 0,
+      errorClass: null,
+      startedAt: 0,
+      finishedAt: null,
+      updatedAt: Date.now()
+    };
+    this.save(job);
+    this.queueRun(job.jobId, job);
+    return { jobId: job.jobId, resumed: false };
+  }
+  /** Full supersedes in-flight recent: invalidate token, pause, then queue behind the lane. */
+  supersedeRecent(sessionId, scope) {
+    const row = this.store.findActiveJob(sessionId, scope);
+    if (!row || row.mode !== "recent") return;
+    const job = this.fromRow(row);
+    this.tokens.delete(job.jobId);
+    this.cancelled.add(job.jobId);
+    this.store.deleteChain(sessionId, "messages:recent");
+    this.save({ ...job, state: "paused", errorClass: "SUPERSEDED_BY_FULL", updatedAt: Date.now() });
+  }
+  cancel(sessionId, scope) {
+    const row = this.store.findActiveJob(sessionId, scope);
+    if (!row || !["queued", "running"].includes(row.state)) return false;
+    this.cancelled.add(row.job_id);
+    this.tokens.delete(row.job_id);
+    const job = this.fromRow(row);
+    this.save({ ...job, state: "paused", updatedAt: Date.now() });
+    return true;
+  }
+  cancelAll() {
+    const rows = this.store.activeJobs();
+    for (const row of rows) {
+      this.cancelled.add(row.job_id);
+      this.tokens.delete(row.job_id);
+    }
+    return rows.length;
+  }
+  resumeOnStartup() {
+    for (const row of this.store.activeJobs()) {
+      const job = this.fromRow(row);
+      this.save({ ...job, state: "queued" });
+      this.queueRun(job.jobId, this.currentJob(job.jobId) ?? job);
+    }
+  }
+  completedRecent(sessionId) {
+    const job = this.store.findJob(sessionId, "own", "recent");
+    if (!job || job.state !== "completed") return null;
+    const chain = this.store.getChain(sessionId, "messages:recent");
+    if (!chain || chain.cursor !== null || Number(chain.complete) !== 1) return null;
+    let filters = {};
+    try {
+      filters = JSON.parse(chain.filters_json ?? chain.filtersJson ?? "{}");
+    } catch {
+    }
+    if (filters.recentOnePage !== true || filters.sourceGeneration !== this.source.capture()) return null;
+    const nonce = this.storedAttemptNonce(sessionId, job.job_id);
+    if (!nonce || filters.recentOwner !== this.recentOwner(job.job_id, nonce)) return null;
+    return { jobId: job.job_id };
+  }
+  async run(jobId) {
+    if (this.activeRuns.has(jobId)) return;
+    const initialRow = this.store.getJob(jobId);
+    if (!initialRow) return;
+    const job = this.fromRow(initialRow);
+    if (job.state === "completed" || this.cancelled.has(jobId)) return;
+    this.activeRuns.add(jobId);
+    const token = this.token(jobId);
+    const generation = this.source.capture();
+    this.ancestorErrors.delete(jobId);
+    const startedAt2 = job.startedAt || Date.now();
+    this.save({ ...job, state: "running", startedAt: startedAt2, updatedAt: Date.now() });
+    const owner = job.mode === "recent" ? this.recentOwner(jobId, this.ensureAttemptNonce(job.sessionId, jobId)) : void 0;
+    try {
+      const scope = job.scope;
+      let nodes = await this.discover(job.sessionId, generation, token, jobId, scope);
+      if (!this.assertLive(jobId, token, generation)) return;
+      let members = this.resolveMembers(job.sessionId, scope, nodes);
+      let completed = this.completedMembers(members, job.mode, owner);
+      if (!this.saveIfLive(jobId, token, generation, {
+        sessionsTotal: members.length,
+        sessionsCompleted: completed,
+        updatedAt: Date.now()
+      })) return;
+      for (const sessionId of members) {
+        if (!this.assertLive(jobId, token, generation)) return;
+        if (!this.saveIfLive(jobId, token, generation, {
+          currentSession: sessionId,
+          sessionsCompleted: completed,
+          updatedAt: Date.now()
+        })) return;
+        const skipMember = job.mode === "recent" && this.modeChainComplete(sessionId, "recent", owner);
+        if (!skipMember) {
+          if (job.mode === "recent") {
+            this.store.deleteChain(sessionId, "messages:recent");
+            await this.backfillRecent(sessionId, generation, token, jobId, job.trigger, owner);
+          } else await this.backfillFull(sessionId, generation, token, jobId);
+        }
+        completed = this.completedMembers(members, job.mode, owner);
+        if (!this.assertLive(jobId, token, generation)) return;
+        this.saveOwned(jobId, token, { sessionsCompleted: completed, updatedAt: Date.now() });
+      }
+      let descendantsChanged = false;
+      if (scope === "tree") {
+        const latest = await this.discover(job.sessionId, generation, token, jobId, scope);
+        if (!this.assertLive(jobId, token, generation)) return;
+        const beforeIds = new Set(nodes.map((n) => n.id));
+        const afterIds = new Set(latest.map((n) => n.id));
+        const beforeParents = new Map(nodes.map((n) => [n.id, n.parentId ?? null]));
+        const afterParents = new Map(latest.map((n) => [n.id, n.parentId ?? null]));
+        descendantsChanged = beforeIds.size !== afterIds.size || [...afterIds].some((id) => !beforeIds.has(id)) || [...afterIds].some((id) => beforeParents.get(id) !== afterParents.get(id));
+        for (const id of [...afterIds].filter((id2) => !beforeIds.has(id2))) {
+          if (!this.assertLive(jobId, token, generation)) return;
+          if (!this.saveIfLive(jobId, token, generation, {
+            currentSession: id,
+            sessionsCompleted: completed,
+            updatedAt: Date.now()
+          })) return;
+          if (!(job.mode === "recent" && this.modeChainComplete(id, "recent", owner))) {
+            if (job.mode === "recent") {
+              this.store.deleteChain(id, "messages:recent");
+              await this.backfillRecent(id, generation, token, jobId, job.trigger, owner);
+            } else await this.backfillFull(id, generation, token, jobId);
           }
-          if (limit === initialLimit) limit = 10;
-          else if (limit === 10) limit = 1;
-          else break;
-          this.store.deleteChain(sessionId, chainId);
-          chain = null;
-          seenCursors.clear();
-          continue;
+        }
+        members = this.resolveMembers(job.sessionId, scope, latest);
+        nodes = latest;
+        completed = this.completedMembers(members, job.mode, owner);
+        if (!this.assertLive(jobId, token, generation)) return;
+        if (!this.saveIfLive(jobId, token, generation, {
+          sessionsTotal: members.length,
+          sessionsCompleted: completed,
+          updatedAt: Date.now()
+        })) return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, this.PAGE_YIELD_MS));
+      if (!this.assertLive(jobId, token, generation)) return;
+      const ancestorError = this.ancestorErrors.get(jobId) ?? null;
+      const dirty = this.dirtySessions().length > 0;
+      let complete = members.length > 0 && !descendantsChanged && !ancestorError;
+      if (job.mode === "full") {
+        if (dirty) complete = false;
+        if (complete) complete = members.every((id) => this.modeChainComplete(id, "full"));
+      } else if (complete) {
+        complete = members.every((id) => this.modeChainComplete(id, "recent"));
+      }
+      if (!complete && job.mode === "full") {
+        for (const id of members) this.reopenFullMember(id);
+      }
+      completed = this.completedMembers(members, job.mode, owner);
+      this.saveOwned(jobId, token, {
+        state: complete ? "completed" : "paused",
+        sessionsCompleted: completed,
+        errorClass: ancestorError,
+        finishedAt: complete ? Date.now() : null,
+        updatedAt: Date.now()
+      });
+    } catch (error) {
+      if (this.tokens.get(jobId) !== token || this.cancelled.has(jobId)) return;
+      const code = normalizeErrorClass(error?.code ?? "BACKFILL_FAILED");
+      if (code === "PERMISSION_REQUIRED" && this.source.isValid(generation)) {
+        this.source.blockReads();
+        this.onPermissionRequired();
+      }
+      this.saveOwned(jobId, token, {
+        state: "failed",
+        errorClass: code,
+        finishedAt: Date.now(),
+        updatedAt: Date.now()
+      });
+    } finally {
+      this.activeRuns.delete(jobId);
+      if (this.tokens.get(jobId) === token) this.tokens.delete(jobId);
+    }
+  }
+  /** One successful newest page only; monotonic cap ladder, no cursor follow. */
+  async backfillRecent(sessionId, generation, token, jobId, trigger, owner) {
+    const configured = Math.max(1, Math.min(100, this.settings.backfillLimit));
+    const initial = trigger === "panel-open" ? Math.min(configured, 50) : configured;
+    const ladder = [...new Set([initial, 50, 10, 1].filter((n) => n <= initial))].sort((a, b) => b - a);
+    for (const limit of ladder) {
+      if (!this.assertLive(jobId, token, generation)) return 0;
+      try {
+        const route = `/api/session/${encodeURIComponent(sessionId)}/message?order=desc&limit=${limit}`;
+        const page = decodeMessagePage(await this.client.get(route));
+        if (!this.assertLive(jobId, token, generation)) return 0;
+        const rows = page.data;
+        if (!this.commitRows(sessionId, rows, generation)) throw failure("STALE_BATCH");
+        this.recordPage(jobId, token);
+        const headIds = rows.slice(0, 3).map((row) => this.rowId(row));
+        this.store.saveChain({
+          sessionId,
+          chainId: "messages:recent",
+          cursor: null,
+          complete: true,
+          filtersJson: JSON.stringify({
+            recentOnePage: true,
+            sourceGeneration: this.source.capture(),
+            recentOwner: owner,
+            order: "desc",
+            limit,
+            headIds
+          }),
+          updatedAt: Date.now()
+        });
+        this.store.setSessionHistoryState(this.source.sourceId, sessionId, false);
+        this.onChanged(sessionId);
+        return 1;
+      } catch (error) {
+        if (!this.valid(jobId, token, generation)) return 0;
+        const code = normalizeErrorClass(error?.code) ?? "BACKFILL_FAILED";
+        if (isCapError(code) && limit > 1) continue;
+        if (isCapError(code)) {
+          if (!this.assertLive(jobId, token, generation)) return 0;
+          this.store.deleteChain(sessionId, "messages:recent");
+          this.store.setSessionHistoryState(this.source.sourceId, sessionId, false);
+          throw failure("CAP_EXCEEDED");
         }
         if (code === "PERMISSION_REQUIRED") {
           this.source.blockReads();
           this.onPermissionRequired();
         }
-        throw error;
+        throw failure(code);
       }
-      if (!this.source.isValid(captured) || !this.source.isValid(generation)) {
-        throw Object.assign(new Error("stale batch"), { code: "STALE_BATCH" });
-      }
-      const rows = Array.isArray(response.data) ? response.data : [];
-      const extracted = [];
-      const activityTimes = [];
-      const extras = { users: [], compactions: [], retries: [] };
-      for (const value of rows) {
-        const message = normalizeMessage(value);
-        if (!message) continue;
-        if ((message.role === "user" || message.role === "assistant") && message.timing.created !== null) {
-          activityTimes.push(message.timing.created);
-        }
-        const messageExtras = extractMessageExtras(message, sessionId);
-        if (messageExtras.users) extras.users.push(...messageExtras.users);
-        if (messageExtras.compactions) extras.compactions.push(...messageExtras.compactions);
-        if (messageExtras.retries) extras.retries.push(...messageExtras.retries);
-        const step = extractStep(message, sessionId);
-        if (!step) continue;
-        extracted.push({ step, tools: extractTools(message, sessionId), activity: message.timing.created });
-      }
-      const committed = this.store.commitBackfillPage(
-        this.source.sourceId,
-        extracted.map((row) => ({ step: row.step, tools: row.tools })),
-        sessionId,
-        captured,
-        () => this.source.capture(),
-        activityTimes,
-        extras
-      );
-      if (!committed) throw Object.assign(new Error("stale batch"), { code: "STALE_BATCH" });
-      if (!headCaptured) {
-        firstIds = rows.slice(0, 3).map((r) => r.id ?? r.info?.id ?? "");
-        headCaptured = true;
-      }
-      pages += 1;
-      this.onChanged(sessionId);
-      const next = response.cursor?.next ?? null;
-      const nextChain = {
-        sessionId,
-        chainId,
-        cursor: next,
-        filtersJson: JSON.stringify({ order: chain?.cursor ? null : "desc", direction: "next", limit, parentID: null, type: null, headIds: firstIds }),
-        complete: false,
-        updatedAt: Date.now()
-      };
-      this.store.saveChain(nextChain);
-      chain = nextChain;
-      if (!next) break;
-      if (seenCursors.has(next)) {
-        this.store.saveChain({ ...nextChain, cursor: null, complete: false, updatedAt: Date.now() });
-        this.store.setSessionHistoryState(this.source.sourceId, sessionId, false);
-        throw Object.assign(new Error("cursor.next cycle"), { code: "CURSOR_CYCLE" });
-      }
-      seenCursors.add(next);
-      await new Promise((resolve) => setTimeout(resolve, this.PAGE_YIELD_MS));
     }
-    if (isCancelled()) return pages;
-    if (mode === "full" && chain && !chain.cursor) {
-      const tailGeneration = this.source.capture();
-      const tail = await this.client.get(
-        `/api/session/${encodeURIComponent(sessionId)}/message?order=desc&limit=${limit}`
-      );
-      if (!this.source.isValid(tailGeneration) || !this.source.isValid(generation)) {
-        throw Object.assign(new Error("stale tail"), { code: "STALE_BATCH" });
+    throw failure("CAP_EXCEEDED");
+  }
+  /** Full walk; at limit 1 the last valid cursor is retained for manual retry. */
+  async backfillFull(sessionId, generation, token, jobId) {
+    const initial = Math.max(1, Math.min(100, this.settings.backfillLimit));
+    const ladder = [...new Set([initial, 50, 10, 1].filter((n) => n <= initial))].sort((a, b) => b - a);
+    let level = 0;
+    let limit = ladder[0];
+    let chain = this.store.getChain(sessionId, "messages:full");
+    const chainWasComplete = !!chain && Number(chain.complete) === 1;
+    const tailOnly = !!chain && chain.cursor === null && this.chainFilters(chain).walkExhausted === true;
+    let pages = 0;
+    let firstIds = [];
+    try {
+      firstIds = chain?.filtersJson ? JSON.parse(chain.filtersJson).headIds ?? [] : [];
+    } catch {
+    }
+    let headCaptured = firstIds.length > 0;
+    const seenCursors = /* @__PURE__ */ new Set();
+    if (chain?.cursor) seenCursors.add(chain.cursor);
+    let producingFilters = chain?.filtersJson ?? JSON.stringify({ order: "desc", direction: "next", limit, parentID: null, type: null, headIds: firstIds });
+    if (!chainWasComplete && !tailOnly) for (; ; ) {
+      if (!this.assertLive(jobId, token, generation)) return pages;
+      const route = chain?.cursor ? `/api/session/${encodeURIComponent(sessionId)}/message?cursor=${encodeURIComponent(chain.cursor)}&limit=${limit}` : `/api/session/${encodeURIComponent(sessionId)}/message?order=desc&limit=${limit}`;
+      try {
+        const page = decodeMessagePage(await this.client.get(route));
+        if (!this.assertLive(jobId, token, generation)) return pages;
+        const rows = page.data;
+        if (!this.commitRows(sessionId, rows, generation)) throw failure("STALE_BATCH");
+        if (!headCaptured) {
+          firstIds = rows.slice(0, 3).map((row) => this.rowId(row));
+          headCaptured = true;
+        }
+        pages += 1;
+        if (!this.assertLive(jobId, token, generation)) return pages;
+        this.recordPage(jobId, token);
+        this.onChanged(sessionId);
+        const next = page.cursor.next ?? null;
+        const nextChain = {
+          sessionId,
+          chainId: "messages:full",
+          cursor: next,
+          filtersJson: JSON.stringify({
+            order: chain?.cursor ? null : "desc",
+            direction: "next",
+            limit,
+            parentID: null,
+            type: null,
+            headIds: firstIds
+          }),
+          complete: false,
+          updatedAt: Date.now()
+        };
+        this.store.saveChain(nextChain);
+        chain = nextChain;
+        producingFilters = nextChain.filtersJson;
+        if (!next) break;
+        if (seenCursors.has(next)) {
+          if (!this.assertLive(jobId, token, generation)) return pages;
+          this.store.saveChain({ ...nextChain, cursor: null, complete: false, updatedAt: Date.now() });
+          this.store.setSessionHistoryState(this.source.sourceId, sessionId, false);
+          throw failure("CURSOR_CYCLE");
+        }
+        seenCursors.add(next);
+        await new Promise((resolve) => setTimeout(resolve, this.PAGE_YIELD_MS));
+      } catch (error) {
+        if (!this.valid(jobId, token, generation)) return pages;
+        const code = normalizeErrorClass(error?.code) ?? "BACKFILL_FAILED";
+        if (code === "PERMISSION_REQUIRED") {
+          this.source.blockReads();
+          this.onPermissionRequired();
+        }
+        if (isCapError(code)) {
+          if (!this.assertLive(jobId, token, generation)) return pages;
+          if (!this.source.isValid(generation)) throw failure("STALE_BATCH");
+          level += 1;
+          if (level >= ladder.length) {
+            if (!this.assertLive(jobId, token, generation)) return pages;
+            if (chain) this.store.saveChain({
+              sessionId,
+              chainId: "messages:full",
+              cursor: chain.cursor,
+              complete: false,
+              filtersJson: JSON.stringify({
+                ...JSON.parse(producingFilters),
+                ...this.chainFilters(chain),
+                capExceededAtLimit: limit,
+                sourceGeneration: this.source.capture()
+              }),
+              updatedAt: Date.now()
+            });
+            this.store.setSessionHistoryState(this.source.sourceId, sessionId, false);
+            throw failure("CAP_EXCEEDED");
+          }
+          limit = ladder[level];
+          if (!this.assertLive(jobId, token, generation)) return pages;
+          if (chain) this.store.saveChain({
+            sessionId,
+            chainId: "messages:full",
+            cursor: chain.cursor,
+            complete: false,
+            filtersJson: JSON.stringify({
+              ...JSON.parse(producingFilters),
+              ...this.chainFilters(chain),
+              retryLimit: limit,
+              sourceGeneration: this.source.capture()
+            }),
+            updatedAt: Date.now()
+          });
+          continue;
+        }
+        throw failure(code);
       }
-      const tailIds = (tail.data ?? []).slice(0, 3).map((r) => r.id ?? r.info?.id ?? "");
-      const stable = tailIds.length === firstIds.length && tailIds.every((id, i) => id === firstIds[i]);
-      this.store.saveChain({ ...chain, complete: stable, updatedAt: Date.now() });
-      this.store.setSessionHistoryState(this.source.sourceId, sessionId, stable);
-    } else {
-      this.store.setSessionHistoryState(this.source.sourceId, sessionId, false);
+    }
+    if (!this.assertLive(jobId, token, generation)) return pages;
+    const tailGeneration = this.source.capture();
+    let tailLevel = 0;
+    for (; ; ) {
+      const tailLimit = ladder[tailLevel];
+      try {
+        const tail = decodeMessagePage(await this.client.get(
+          `/api/session/${encodeURIComponent(sessionId)}/message?order=desc&limit=${tailLimit}`
+        ));
+        if (!this.assertLive(jobId, token, generation)) return pages;
+        if (!this.source.isValid(tailGeneration)) throw failure("STALE_BATCH");
+        const tailIds = tail.data.slice(0, 3).map((row) => this.rowId(row));
+        const stable = tailIds.length === firstIds.length && tailIds.every((id, i) => id === firstIds[i]);
+        if (chain) {
+          const filters = { ...this.chainFilters(chain), tailLimit };
+          if (stable) filters.walkExhausted = true;
+          else delete filters.walkExhausted;
+          this.store.saveChain({
+            sessionId,
+            chainId: "messages:full",
+            cursor: chain.cursor,
+            filtersJson: JSON.stringify(filters),
+            complete: stable,
+            updatedAt: Date.now()
+          });
+        }
+        this.store.setSessionHistoryState(this.source.sourceId, sessionId, stable);
+        break;
+      } catch (error) {
+        if (!this.valid(jobId, token, generation)) return pages;
+        const code = normalizeErrorClass(error?.code) ?? "BACKFILL_FAILED";
+        if (code === "PERMISSION_REQUIRED") {
+          this.source.blockReads();
+          this.onPermissionRequired();
+        }
+        if (!isCapError(code)) throw failure(code);
+        if (!this.assertLive(jobId, token, generation)) return pages;
+        if (tailLevel < ladder.length - 1) {
+          tailLevel += 1;
+          continue;
+        }
+        if (chain) this.store.saveChain({
+          sessionId,
+          chainId: "messages:full",
+          cursor: chain.cursor,
+          filtersJson: JSON.stringify({
+            ...this.chainFilters(chain),
+            walkExhausted: true,
+            tailCapExceededAtLimit: 1,
+            sourceGeneration: this.source.capture()
+          }),
+          complete: false,
+          updatedAt: Date.now()
+        });
+        this.store.setSessionHistoryState(this.source.sourceId, sessionId, false);
+        throw failure(code);
+      }
     }
     await new Promise((resolve) => setTimeout(resolve, this.PAGE_YIELD_MS));
     return pages;
   }
+  chainFilters(chain) {
+    try {
+      return JSON.parse(chain.filtersJson ?? "{}");
+    } catch {
+      return {};
+    }
+  }
+  rowId(row) {
+    const value = row;
+    return typeof value?.id === "string" ? value.id : typeof value?.info?.id === "string" ? value.info.id : "";
+  }
+  commitRows(sessionId, rows, generation) {
+    const extracted = [];
+    const activityTimes = [];
+    const extras = { users: [], compactions: [], retries: [] };
+    for (const value of rows) {
+      const message = normalizeMessage(value);
+      if (!message) continue;
+      if ((message.role === "user" || message.role === "assistant") && message.timing.created !== null) {
+        activityTimes.push(message.timing.created);
+      }
+      const messageExtras = extractMessageExtras(message, sessionId);
+      if (messageExtras.users) extras.users.push(...messageExtras.users);
+      if (messageExtras.compactions) extras.compactions.push(...messageExtras.compactions);
+      if (messageExtras.retries) extras.retries.push(...messageExtras.retries);
+      const step = extractStep(message, sessionId);
+      if (!step) continue;
+      extracted.push({ step, tools: extractTools(message, sessionId), activity: message.timing.created });
+    }
+    return this.store.commitBackfillPage(
+      this.source.sourceId,
+      extracted.map((row) => ({ step: row.step, tools: row.tools })),
+      sessionId,
+      generation,
+      () => this.source.capture(),
+      activityTimes,
+      extras
+    );
+  }
   resolveMembers(sessionId, scope, nodes) {
     if (scope === "own") return [sessionId];
-    const tree = collectTree(sessionId, nodes, this.settings.includeArchived);
-    return tree.order;
+    const order = collectTree(sessionId, nodes, this.settings.includeArchived).order;
+    return order.length > 0 ? order : [sessionId];
   }
-  async discover(sessionId, generation, isCancelled = () => false) {
-    if (this.source.readBlocked) {
-      throw Object.assign(new Error("permission_required"), { code: "PERMISSION_REQUIRED" });
-    }
+  async discover(sessionId, generation, token, jobId, scope) {
+    if (this.source.readBlocked) throw failure("PERMISSION_REQUIRED");
     const nodes = /* @__PURE__ */ new Map();
     const add = (value) => {
       const info = normalizeSession(value);
@@ -3204,61 +3753,87 @@ var Backfill = class {
       const membershipChanged = !prior || prior.parentId !== info.parentId || prior.archived !== (info.archived ? 1 : 0) || prior.deleted !== willBeDeleted;
       if (snapshot) {
         snapshot.deleted = willBeDeleted;
-        const committed = this.store.commitDiscoveryMembership(
+        if (!this.valid(jobId, token, generation)) return null;
+        if (!this.store.commitDiscoveryMembership(
           this.source.sourceId,
           snapshot,
           generation,
           generation,
           membershipChanged,
           () => this.source.capture()
-        );
-        if (!committed) throw Object.assign(new Error("stale discovery batch"), { code: "STALE_BATCH" });
+        )) throw failure("STALE_BATCH");
       }
       const node = { id: info.id, parentId: info.parentId, archived: !!info.archived, deleted: !!willBeDeleted };
       nodes.set(node.id, node);
       return node;
     };
     let current = sessionId;
-    const visited = /* @__PURE__ */ new Set([current]);
+    let highestId = sessionId;
+    let ancestorFailure = null;
     for (let depth = 0; depth < 64; depth += 1) {
-      if (isCancelled()) return [...nodes.values()];
+      if (!this.assertLive(jobId, token, generation)) return [...nodes.values()];
       const captured = this.source.capture();
-      const value = await this.client.get(`/api/session/${encodeURIComponent(current)}`);
-      if (!this.source.isValid(captured)) throw Object.assign(new Error("stale batch"), { code: "STALE_BATCH" });
+      let value;
+      try {
+        value = decodeSessionDetail(await this.client.get(`/api/session/${encodeURIComponent(current)}`), current);
+      } catch (error) {
+        const code = normalizeErrorClass(error?.code) ?? "BACKFILL_FAILED";
+        if (current === sessionId) throw failure(code);
+        if (code !== "NOT_FOUND") throw failure(code);
+        ancestorFailure = "PARENT_UNAVAILABLE";
+        break;
+      }
+      if (!this.source.isValid(captured)) throw failure("STALE_BATCH");
       const node = add(value);
-      if (!node?.parentId || visited.has(node.parentId)) break;
-      visited.add(node.parentId);
+      if (current !== sessionId && node && node.parentId && nodes.has(node.parentId)) {
+        ancestorFailure = "PARENT_CYCLE";
+        break;
+      }
+      if (!node?.parentId) break;
+      if (depth === 63) {
+        ancestorFailure = "DEPTH_LIMIT";
+        break;
+      }
+      highestId = node.parentId;
       current = node.parentId;
     }
-    const queue = [...nodes.keys()];
-    const queued = new Set(queue);
+    if (ancestorFailure && scope === "tree") {
+      this.ancestorErrors.set(jobId, ancestorFailure);
+      this.store.setSessionHistoryState(this.source.sourceId, sessionId, false);
+    }
+    if (scope === "own") return [...nodes.values()];
+    const queue = [{ id: highestId, depth: 0 }];
+    const queued = new Set(queue.map((entry) => entry.id));
     let queueIndex = 0;
     while (queueIndex < queue.length) {
-      const parent = queue[queueIndex++];
+      if (!this.assertLive(jobId, token, generation)) return [...nodes.values()];
+      const entry = queue[queueIndex++];
+      const parent = entry.id;
+      if (entry.depth >= 64) {
+        this.ancestorErrors.set(jobId, "DEPTH_LIMIT");
+        this.store.setSessionHistoryState(this.source.sourceId, sessionId, false);
+        break;
+      }
       let cursor = null;
       const seenCursors = /* @__PURE__ */ new Set();
       for (; ; ) {
-        if (isCancelled()) return [...nodes.values()];
         const route = cursor ? `/api/session?parentID=${encodeURIComponent(parent)}&cursor=${encodeURIComponent(cursor)}&limit=100` : `/api/session?parentID=${encodeURIComponent(parent)}&order=desc&limit=100`;
         const captured = this.source.capture();
-        const response = await this.client.get(route);
-        if (!this.source.isValid(captured)) throw Object.assign(new Error("stale batch"), { code: "STALE_BATCH" });
-        const children = [];
-        for (const childValue of response.data ?? []) {
-          const node = add(childValue);
-          if (node) children.push(node);
-        }
-        for (const child of children) {
-          if (!queued.has(child.id)) {
+        const response = decodeSessionPage(await this.client.get(route));
+        if (!this.assertLive(jobId, token, generation)) return [...nodes.values()];
+        if (!this.source.isValid(captured)) throw failure("STALE_BATCH");
+        for (const childValue of response.items) {
+          const child = add(childValue);
+          if (child && !queued.has(child.id)) {
             queued.add(child.id);
-            queue.push(child.id);
+            queue.push({ id: child.id, depth: entry.depth + 1 });
           }
         }
-        cursor = response.cursor?.next ?? null;
+        cursor = response.nextCursor;
         if (!cursor) break;
         if (seenCursors.has(cursor)) {
           this.store.setSessionHistoryState(this.source.sourceId, sessionId, false);
-          throw Object.assign(new Error("descendant cursor cycle"), { code: "CURSOR_CYCLE" });
+          throw failure("CURSOR_CYCLE");
         }
         seenCursors.add(cursor);
       }
@@ -3444,7 +4019,7 @@ function decodeCursor(token, expected) {
   try {
     const parsed = JSON.parse(Buffer.from(token, "base64url").toString("utf8"));
     if ("offset" in parsed || "page" in parsed) return null;
-    if (parsed.sourceId !== expected.sourceId || parsed.kind !== expected.kind || parsed.scope !== expected.scope || parsed.revision !== expected.revision || parsed.settings !== expected.settings || (parsed.filter ?? "") !== (expected.filter ?? "") || (parsed.sort ?? "") !== (expected.sort ?? "")) return null;
+    if (parsed.sourceId !== expected.sourceId || parsed.kind !== expected.kind || parsed.scope !== expected.scope || parsed.revision !== expected.revision || parsed.sourceGeneration !== expected.sourceGeneration || parsed.settings !== expected.settings || (parsed.filter ?? "") !== (expected.filter ?? "") || (parsed.sort ?? "") !== (expected.sort ?? "")) return null;
     return typeof parsed.cursor === "string" ? parsed.cursor : null;
   } catch {
     return null;
@@ -3684,12 +4259,29 @@ var DEFAULT_SETTINGS = { retentionDays: 90, includeArchived: false, backfillLimi
 var clamp = (value, fallback, max) => value === null || !Number.isFinite(value) || value < 1 ? fallback : Math.min(Math.floor(value), max);
 var scopeOf = (search) => search.get("scope") === "tree" ? "tree" : "own";
 var outcomeOf = (step) => step.outcome ?? (step.errorType !== null ? "failed" : step.timing.firstToken !== null ? "completed" : "timing_unavailable");
+var jobDto = (row) => row ? {
+  jobId: row.job_id,
+  sessionId: row.session_id,
+  scope: row.scope,
+  mode: row.mode,
+  trigger: row.trigger ?? "manual",
+  state: row.state,
+  currentSession: row.current_session ?? null,
+  pagesCommitted: Number(row.pages_committed ?? 0),
+  sessionsTotal: Number(row.sessions_total ?? 0),
+  sessionsCompleted: Number(row.sessions_completed ?? 0),
+  errorClass: row.error_class ?? null,
+  startedAt: Number(row.started_at ?? 0),
+  finishedAt: row.finished_at ?? null,
+  updatedAt: Number(row.updated_at ?? 0)
+} : null;
 function cursorBinding(ctx, kind, scope) {
   return {
     sourceId: ctx.source.sourceId,
     kind,
     scope,
     revision: String(ctx.store.aggregateVersion("global")),
+    sourceGeneration: String(ctx.source.generationValue),
     settings: JSON.stringify(ctx.backfill.settings)
   };
 }
@@ -3698,18 +4290,41 @@ var storeBoundaries = (ctx, id) => typeof ctx.store.userBoundaries === "function
 var storeCompactions = (ctx, id) => typeof ctx.store.compactionUsage === "function" ? ctx.store.compactionUsage(id) : [];
 var storeRetries = (ctx, id) => typeof ctx.store.retries === "function" ? ctx.store.retries(id) : [];
 var storeExecutions = (ctx, id) => typeof ctx.store.executionEvents === "function" ? ctx.store.executionEvents(id) : [];
-function sessionItem(snapshot) {
+function sessionItem(snapshot, isCurrent = false) {
+  const unknown = snapshot.historyState === "unknown";
   return {
     sessionId: snapshot.sessionId,
-    parentId: snapshot.parentId,
-    projectId: snapshot.projectId,
-    activityAt: snapshot.activityAt,
-    indexedSteps: snapshot.indexedCount,
-    historyComplete: snapshot.historyState === "complete",
-    archived: !!snapshot.archived,
-    deleted: !!snapshot.deleted
+    parentId: snapshot.parentId ?? null,
+    projectId: snapshot.projectId ?? null,
+    activityAt: snapshot.activityAt ?? null,
+    indexedSteps: unknown ? null : snapshot.indexedCount,
+    historyComplete: unknown ? null : snapshot.historyState === "complete",
+    archived: unknown ? null : !!snapshot.archived,
+    deleted: unknown ? null : !!snapshot.deleted,
+    isCurrent
   };
 }
+var currentPlaceholder = (sessionId) => ({
+  sessionId,
+  parentId: null,
+  projectId: null,
+  createdAt: null,
+  activityAt: null,
+  archived: 0,
+  deleted: 0,
+  historyState: "unknown",
+  indexedCount: 0,
+  oldestIndexedAt: null,
+  newestIndexedAt: null,
+  liveCaptureStart: null,
+  costUsd: null,
+  input: null,
+  output: null,
+  reasoning: null,
+  cacheRead: null,
+  cacheWrite: null,
+  observedAt: null
+});
 function membersFor(ctx, sessionId, scope, includeArchived) {
   if (scope === "own") return [sessionId];
   const nodes = ctx.store.allSessions(includeArchived).map((s) => ({
@@ -4249,7 +4864,10 @@ function summaryRoute(ctx, sessionId, scope, members, search) {
     failureEvents,
     latestSteps,
     indexedSteps: allSteps.length,
-    historyComplete: complete
+    historyComplete: complete,
+    // findJobForSession already returns a normalized camelCase JobDTO; mapping
+    // it through jobDto (a raw-row mapper) would blank every field.
+    backfillJob: typeof ctx.backfill.findJobForSession === "function" ? ctx.backfill.findJobForSession(sessionId, scope) : null
   });
 }
 function handleApi(method, pathname, search, ctx, body) {
@@ -4271,6 +4889,14 @@ function handleApi(method, pathname, search, ctx, body) {
       permissionRequired: !!ctx.live.permissionRequired,
       streamReady: !!ctx.live.streamReady,
       resyncComplete: !!ctx.live.resyncComplete,
+      currentSessionId: typeof ctx.store.getCurrentHostSession === "function" ? ctx.store.getCurrentHostSession(ctx.source.sourceId) : null,
+      ...(() => {
+        const listed = typeof ctx.store.listJobs === "function" ? ctx.store.listJobs(ctx.source.sourceId) : { items: [], total: 0 };
+        return {
+          backfillJobs: listed.items.map(jobDto).filter((job) => !!job).slice(0, 10),
+          backfillJobsOverflowCount: Math.max(0, listed.total - 10)
+        };
+      })(),
       capabilities: ["opencode"]
     });
   }
@@ -4278,14 +4904,17 @@ function handleApi(method, pathname, search, ctx, body) {
     const limit = clamp(Number(search.get("limit")), 20, 100);
     const binding = cursorBinding(ctx, "sessions", "own");
     const before = decodeCursor(search.get("cursor"), binding);
+    const currentId = typeof ctx.store.getCurrentHostSession === "function" ? ctx.store.getCurrentHostSession(ctx.source.sourceId) : null;
     const known = new Set(ctx.store.knownSessionIds());
-    const all = ctx.store.recentSessions(1e4, ctx.backfill.settings.includeArchived).filter((snapshot) => !snapshot.parentId || !known.has(snapshot.parentId));
-    const index = before ? all.findIndex((s) => s.sessionId === before) : -1;
+    const rest = ctx.store.recentSessions(1e4, ctx.backfill.settings.includeArchived).filter((snapshot) => snapshot.sessionId !== currentId && (!snapshot.parentId || !known.has(snapshot.parentId))).map((snapshot) => ({ snapshot, isCurrent: false }));
+    const current = currentId ? [{ snapshot: ctx.store.sessionSnapshot(currentId) ?? currentPlaceholder(currentId), isCurrent: true }] : [];
+    const all = [...current, ...rest];
+    const index = before ? all.findIndex((entry) => entry.snapshot.sessionId === before) : -1;
     const start2 = before ? index >= 0 ? index + 1 : 0 : 0;
     const rows = all.slice(start2, start2 + limit);
     return ok({
-      items: rows.map(sessionItem),
-      nextCursor: rows.length === limit && start2 + limit < all.length ? encodeCursor({ ...binding, cursor: rows[rows.length - 1].sessionId }) : null,
+      items: rows.map((entry) => sessionItem(entry.snapshot, entry.isCurrent)),
+      nextCursor: rows.length === limit && start2 + limit < all.length ? encodeCursor({ ...binding, cursor: rows[rows.length - 1].snapshot.sessionId }) : null,
       overflowCount: Math.max(0, all.length - start2 - rows.length)
     });
   }
@@ -4314,27 +4943,15 @@ function handleApi(method, pathname, search, ctx, body) {
     ctx.store.clearAllMetrics();
     if (typeof ctx.live.resetAfterClear === "function") ctx.live.resetAfterClear();
     if (typeof ctx.store.checkpoint === "function") ctx.store.checkpoint();
-    if (wasRunning && typeof ctx.live.start === "function") {
-      ctx.live.start();
-      if (typeof ctx.live.completeInitialResync === "function") ctx.live.completeInitialResync();
-    }
+    if (wasRunning && typeof ctx.live.start === "function") ctx.live.start();
+    if (typeof ctx.rerunResolution === "function") ctx.rerunResolution();
     return ok({ cleared: true });
   }
   const jobMatch = /^\/v1\/jobs\/([^/]+)$/.exec(pathname);
   if (jobMatch) {
     const row = ctx.store.getJob(decodeURIComponent(jobMatch[1]));
     if (!row) return fail("NOT_FOUND", "Unknown job.", false);
-    return ok({
-      jobId: row.job_id,
-      sessionId: row.session_id,
-      scope: row.scope,
-      mode: row.mode,
-      state: row.state,
-      currentSession: row.current_session ?? null,
-      pagesCommitted: Number(row.pages_committed),
-      errorClass: row.error_class ?? null,
-      updatedAt: Number(row.updated_at)
-    });
+    return ok(jobDto(row));
   }
   const match = /^\/v1\/session\/([^/]+)(?:\/(steps|tree|breakdowns|backfill|backfill\/cancel))?$/.exec(pathname);
   if (!match) return fail("NOT_FOUND", "Unknown route.", false);
@@ -4344,8 +4961,17 @@ function handleApi(method, pathname, search, ctx, body) {
   ctx.backfill.touch(sessionId);
   if (sub === "backfill" && method === "POST") {
     const input = body ?? {};
-    const result = ctx.backfill.start(sessionId, input.scope === "tree" ? "tree" : "own", input.mode === "recent" ? "recent" : "full");
-    return ok({ ...result, job: ctx.store.getJob(result.jobId) });
+    const requestScope = input.scope;
+    const requestMode = input.mode;
+    const trigger = input.trigger === void 0 ? "manual" : input.trigger;
+    if (requestScope !== "own" && requestScope !== "tree" || requestMode !== "recent" && requestMode !== "full" || trigger !== "panel-open" && trigger !== "manual" || trigger === "panel-open" && (requestScope !== "own" || requestMode !== "recent")) {
+      return fail("INVALID_REQUEST", "Invalid scope, mode or trigger.", false);
+    }
+    if (trigger === "panel-open") {
+      if (typeof ctx.store.setCurrentHostSession === "function" && ctx.store.setCurrentHostSession(sessionId, ctx.source.sourceId)) ctx.store.bumpAggregate("global");
+    }
+    const result = ctx.backfill.start(sessionId, requestScope, requestMode, trigger);
+    return ok({ ...result, job: jobDto(ctx.store.getJob(result.jobId)) });
   }
   if (sub === "backfill/cancel" && method === "POST") {
     const bodyScope = body?.scope;
@@ -4360,6 +4986,74 @@ function handleApi(method, pathname, search, ctx, body) {
   if (sub === "breakdowns" && method === "GET") return breakdownRoute(ctx, scope, members, search);
   if (sub !== "" || method !== "GET") return fail("NOT_FOUND", "Unknown route.", false);
   return summaryRoute(ctx, sessionId, scope, members, search);
+}
+
+// src/service/source-resolution.ts
+var transientCodes = /* @__PURE__ */ new Set([
+  "SOURCE_UNAVAILABLE",
+  "RATE_LIMITED",
+  "NETWORK_ERROR",
+  "JSON_INACTIVITY",
+  "ABORTED",
+  "REDIRECT_REFUSED",
+  "TRANSFER_CAP_EXCEEDED",
+  "CAP_EXCEEDED"
+]);
+async function resolveSourceAndResync(ctx) {
+  const { client, source, live, backfill, reconcile, setCaptureState } = ctx;
+  const generation = source.capture();
+  setCaptureState("resolving_source");
+  live.pauseFrames();
+  try {
+    const page = await client.get("/api/session?parentID=null&order=desc&limit=100");
+    if (!source.isValid(generation)) return { ok: false, kind: "stale" };
+    const decoded = decodeSessionPage(page);
+    const sessions = decoded.items.map((item) => normalizeSession(item)?.id).filter((id) => !!id);
+    const projects = decoded.items.map((item) => normalizeSession(item)?.projectId).filter((id) => !!id);
+    const rotated = source.registerStable(sessions, projects);
+    if (rotated) {
+      backfill.cancelAll();
+      reconcile.stop();
+      live.restartForSourceRotation();
+    }
+    live.setSourceResolutionGeneration(source.capture());
+    live.lastResyncAt = Date.now();
+    live.completeInitialResync();
+    live.resumeFrames();
+    return { ok: true, rotated };
+  } catch (error) {
+    const code = error?.code ?? "";
+    const status = error?.status;
+    if (code === "PERMISSION_REQUIRED" || status === 401 || status === 403) {
+      source.blockReads();
+      setCaptureState("permission_required");
+      live.stop();
+      return { ok: false, kind: "permission" };
+    }
+    if (status === 404 || status === 405 || status === 501) {
+      setCaptureState("history_only");
+      live.resumeFrames();
+      return { ok: false, kind: "unsupported" };
+    }
+    if (code === "INVALID_RESPONSE" || transientCodes.has(code)) return { ok: false, kind: "source_failure" };
+    return { ok: false, kind: "source_failure" };
+  }
+}
+function ignoreCaptureState(current, next, pending = false) {
+  return (current === "source_failure" || pending) && !["resolving_source", "history_only", "permission_required"].includes(next);
+}
+async function resolveWithBackoff(ctx, delays = [100, 200, 400, 800, 1600, 3e3]) {
+  let attempts = 0;
+  for (; ; ) {
+    attempts += 1;
+    const outcome = await resolveSourceAndResync(ctx);
+    if (outcome.ok || outcome.kind === "permission" || outcome.kind === "unsupported") {
+      return { outcome, attempts };
+    }
+    const delay = delays[attempts - 1];
+    if (delay === void 0) return { outcome, attempts };
+    await new Promise((resolve) => setTimeout(resolve, delay));
+  }
 }
 
 // src/service/main.ts
@@ -4380,6 +5074,7 @@ async function start() {
   let live = null;
   let reconcile = null;
   let backfill = null;
+  let runResolution = async () => false;
   let localReady = false;
   let localBindMs = null;
   let storageReadyMs = null;
@@ -4411,7 +5106,10 @@ async function start() {
         localReady,
         localBindMs,
         storageReadyMs,
-        captureState
+        captureState,
+        rerunResolution: () => {
+          void runResolution("clear");
+        }
       };
       const result = handleApi(req.method ?? "GET", url.pathname, url.searchParams, ctx, body);
       const status = result.ok && url.pathname.endsWith("/backfill") && req.method === "POST" ? 202 : result.ok ? 200 : 400;
@@ -4449,11 +5147,30 @@ async function start() {
     return collectTree(sessionId, nodes, true).rootId;
   }, (_sessionId) => store.aggregateVersion("global"));
   let resyncDone = false;
+  let resolutionPending = false;
+  let resolutionOrigin = "startup";
+  let stickyFailure = false;
+  let scheduledOrigin = null;
+  let resolutionTimer = null;
+  let resolutionBackoffMs = 1e3;
+  const scheduleResolutionRetry = () => {
+    if (resolutionTimer || !resolutionPending) return;
+    if (scheduledOrigin === null) scheduledOrigin = resolutionOrigin;
+    const delay = resolutionBackoffMs;
+    resolutionBackoffMs = Math.min(resolutionBackoffMs * 2, 3e4);
+    resolutionTimer = setTimeout(() => {
+      resolutionTimer = null;
+      const origin = scheduledOrigin ?? resolutionOrigin;
+      scheduledOrigin = null;
+      retryResolutionNow(origin);
+    }, delay);
+    resolutionTimer.unref?.();
+  };
   const maybeLive = () => {
-    if (resyncDone && captureState !== "permission_required" && captureState !== "history_only" && live?.readyForLive) captureState = "live";
+    if (resyncDone && captureState !== "permission_required" && captureState !== "history_only" && captureState !== "source_failure" && live?.readyForLive) captureState = "live";
   };
   const onChanged = (sessionId) => {
-    live?.markResynced(sessionId);
+    live?.markProcessed(sessionId);
     emitter.hint(sessionId, store.aggregateVersion(sessionId));
     maybeLive();
   };
@@ -4462,7 +5179,7 @@ async function start() {
     live?.stop();
   };
   reconcile = new Reconciler(client, store, source, onChanged, permissionFailure);
-  backfill = new Backfill(client, store, source, onChanged, permissionFailure);
+  backfill = new Backfill(client, store, source, onChanged, permissionFailure, () => live?.dirtySessions ?? []);
   live = new LiveCapture(client, store, source, {
     onSessionChanged: onChanged,
     onReconcile: (sessionId) => reconcile.schedule(sessionId),
@@ -4470,6 +5187,7 @@ async function start() {
       maybeLive();
     },
     onCaptureState: (state) => {
+      if (ignoreCaptureState(captureState, state, resolutionPending)) return;
       if (state === "history_only") captureState = "history_only";
       else if (captureState !== "history_only") captureState = state;
     },
@@ -4479,45 +5197,75 @@ async function start() {
     onPermissionRequired: (state) => {
       captureState = state;
       live?.stop();
+    },
+    onReconnectResolve: async () => {
+      const caller = stickyFailure ? scheduledOrigin ?? resolutionOrigin : "reconnect";
+      const ok2 = await runResolution(caller);
+      if (ok2) {
+        resolutionPending = false;
+        maybeLive();
+      }
+      return ok2;
     }
   });
+  const resolutionContext = () => ({
+    client,
+    store,
+    source,
+    live,
+    backfill,
+    reconcile,
+    setCaptureState: (state) => {
+      if (stickyFailure && state === "resolving_source") return;
+      captureState = state;
+    }
+  });
+  const applyResolutionOutcome = (outcome, caller) => {
+    if (outcome.ok) {
+      resolutionPending = false;
+      stickyFailure = false;
+      scheduledOrigin = null;
+      if (resolutionTimer) {
+        clearTimeout(resolutionTimer);
+        resolutionTimer = null;
+      }
+      resolutionBackoffMs = 1e3;
+      resyncDone = true;
+      if (captureState === "source_failure") captureState = "catching_up";
+      maybeLive();
+      return true;
+    }
+    if (outcome.kind === "permission" || outcome.kind === "unsupported") return false;
+    resyncDone = false;
+    resolutionPending = true;
+    scheduleResolutionRetry();
+    if (caller === "reconnect" && !stickyFailure && captureState !== "source_failure") {
+      captureState = live?.streamReady ? "catching_up" : "reconnecting";
+      return false;
+    }
+    stickyFailure = true;
+    captureState = "source_failure";
+    return false;
+  };
+  runResolution = async (caller) => {
+    if (!stickyFailure || caller !== "reconnect") resolutionOrigin = caller;
+    const { outcome } = await resolveWithBackoff(resolutionContext());
+    return applyResolutionOutcome(outcome, caller);
+  };
+  const retryResolutionNow = (origin) => {
+    void resolveSourceAndResync(resolutionContext()).then((outcome) => applyResolutionOutcome(outcome, origin));
+  };
   captureState = "catching_up";
   live.pauseFrames();
   live.start();
-  try {
-    const resolutionGeneration = source.capture();
-    const page = await client.get("/api/session?parentID=null&order=desc&limit=100");
-    if (!source.isValid(resolutionGeneration)) throw new Error("stale resolution");
-    const sessions = Array.isArray(page?.data) ? page.data : [];
-    const rotated = source.registerStable(
-      sessions.map((value) => normalizeSession(value)?.id).filter((id) => !!id),
-      sessions.map((value) => normalizeSession(value)?.projectId).filter((id) => !!id)
-    );
-    if (rotated) {
-      backfill.cancelAll();
-      reconcile.stop();
-      resyncDone = false;
-      live.restartForSourceRotation();
-      live.completeInitialResync();
-      resyncDone = true;
-    }
-    live.lastResyncAt = Date.now();
-    resyncDone = true;
-    maybeLive();
-    live.completeInitialResync();
-    live.resumeFrames();
-    backfill.resumeOnStartup();
-  } catch (error) {
-    if (error?.code === "PERMISSION_REQUIRED") {
-      source.blockReads();
-      captureState = "permission_required";
-      live.stop();
-    } else {
-      captureState = "history_only";
-      live.resumeFrames();
-    }
-  }
+  const resolved = await runResolution("startup");
+  if (resolved) backfill.resumeOnStartup();
   const shutdown = () => {
+    if (resolutionTimer) {
+      clearTimeout(resolutionTimer);
+      resolutionTimer = null;
+    }
+    scheduledOrigin = null;
     captureState = "stopped";
     live?.stop();
     reconcile?.stop();

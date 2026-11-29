@@ -1,7 +1,7 @@
 import { applyHostReady } from '@openchamber/sdk/ui';
 import type { HostReadyContext } from '@openchamber/sdk';
 import type {
-  HostTokens, Page, Scope, SessionListItem, StatusDTO, SummaryDTO, TreeRowDTO
+  HostTokens, JobDTO, Page, Scope, SessionListItem, StatusDTO, SummaryDTO, TreeRowDTO
 } from '../shared/contracts';
 import { host, isCurrent, nextRequestGeneration, onServiceEvent, serviceGet, servicePost, transportFailure } from './host';
 import { mountSummary } from './summary';
@@ -61,29 +61,103 @@ let offline = false;
 let sessionsGeneration = 0;
 let treeGeneration = 0;
 
+type BackfillEnvelope = { jobId: string; resumed: boolean; job: JobDTO };
+type TrackedJob = { seq: number; job: JobDTO; sessionId: string; scope: Scope; hostAnnounced: boolean };
+let postSeq = 0;
+let tracked: TrackedJob | null = null;
+let pollTimer: ReturnType<typeof setInterval> | null = null;
+let pollSeq = 0;
+let pollRequestSeq = 0;
+let pollInFlight: number | null = null;
+let cleared = false;
+
+const TERMINAL = new Set(['completed', 'failed', 'paused']);
+
+/**
+ * Precedence: the job from a relevant POST, then the selected session's
+ * summary job, then a status job matching the selected session and scope.
+ */
+function trackedJob(): JobDTO | null {
+  if (tracked?.job?.jobId) return tracked.job;
+  const fromSummary = cached?.backfillJob;
+  if (fromSummary?.jobId && fromSummary.sessionId === sessionId && fromSummary.scope === scope) return fromSummary;
+  const candidates = (statusDTO?.backfillJobs ?? [])
+    .filter((job) => !!job?.jobId && job.sessionId === sessionId && job.scope === scope);
+  return candidates.find((job) => !TERMINAL.has(job.state)) ?? candidates[0] ?? null;
+}
+
+/** Track a POST result; terminal jobs are never polled, just refreshed once. */
+function trackJob(entry: TrackedJob): void {
+  tracked = entry;
+  if (!TERMINAL.has(entry.job.state)) startPolling(entry);
+}
+
+/** Invalidate every outstanding poll; refresh exactly once when requested. */
+function stopPolling(refreshAfter = false): void {
+  pollSeq += 1;
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  pollInFlight = null;
+  if (refreshAfter) { void loadSessions(false); void refresh(); }
+}
+
+function startPolling(entry: TrackedJob): void {
+  if (document.hidden || cleared) return;
+  stopPolling(false);
+  const seq = pollSeq;
+  pollTimer = setInterval(() => {
+    if (pollInFlight !== null || pollSeq !== seq || document.hidden || cleared
+      || tracked?.seq !== entry.seq || !tracked?.job?.jobId) return;
+    const jobId = tracked.job.jobId;
+    const requestId = ++pollRequestSeq;
+    pollInFlight = requestId;
+    void serviceGet<JobDTO>(`/v1/jobs/${encodeURIComponent(jobId)}`)
+      .then((result) => {
+        if (pollSeq !== seq || pollInFlight !== requestId || tracked?.seq !== entry.seq
+          || document.hidden || cleared) return;
+        if (!result.ok || !result.data?.jobId) return;
+        tracked!.job = result.data;
+        render();
+        if (TERMINAL.has(result.data.state)) stopPolling(true);
+      })
+      .finally(() => { if (pollInFlight === requestId) pollInFlight = null; });
+  }, 850);
+  pollTimer.unref?.();
+}
+
 const steps = mountSteps(stepsRoot);
 const breakdowns = mountBreakdowns(breakdownRoot);
 const reconciliation = mountReconciliation(reconRoot);
 const failures = mountFailures(failuresRoot);
 const settings = mountSettings(settingsRoot, {
   onClear: () => {
-    // A clear invalidates every visible snapshot; re-read the active chat.
+    // A clear invalidates every visible snapshot and job; re-announce the
+    // preserved host-current chat through the shared resolution path.
     cached = null;
     statusDTO = null;
     treePage = null;
-    void refresh();
+    tracked = null;
+    postSeq += 1;
+    cleared = true;
+    stopPolling(false);
+    void refresh().then(() => { if (appliedHostSessionId) void announceCurrent(appliedHostSessionId); });
   }
 });
 mountGlossary(glossaryRoot);
 
 const history = mountHistory(historyRoot, {
-  onSelect: (id) => { sessionId = id; treePage = null; void refresh(); },
-  onScope: (next) => { scope = next; treePage = null; void refresh(); },
+  onSelect: (id) => { sessionId = id; treePage = null; postSeq += 1; tracked = null; stopPolling(false); void refresh(); },
+  onScope: (next) => {
+    scope = next; treePage = null;
+    const hostJob = tracked?.hostAnnounced && tracked.scope === 'own'
+      && tracked.job.mode === 'recent' && tracked.job.trigger === 'panel-open';
+    if (tracked && !hostJob) { postSeq += 1; tracked = null; stopPolling(false); }
+    void refresh();
+  },
   onBackfill: (mode) => { void startBackfill(mode); },
   onCancel: () => { void cancelBackfill(); },
   onRefresh: () => {
-    // The empty-state action must actually start a recent backfill.
-    if (!cached) void startBackfill('recent');
+    // No indexed metrics means the empty-state action must start a recent job.
+    if (!cached || cached.indexedSteps === null || cached.indexedSteps <= 0) void startBackfill('recent');
     else void refresh();
   },
   onLoadMoreSessions: () => { void loadSessions(true); },
@@ -117,7 +191,7 @@ function render(): void {
     summary: cached, status: statusDTO, loading: busy,
     hasSession: !!sessionId, offline, locale, hostTokens: crossCheckHost
   });
-  history.update(sessionPage, sessionId, scope, cached, statusDTO, treePage, busy);
+  history.update(sessionPage, sessionId, scope, cached, statusDTO, treePage, busy, trackedJob());
   reconciliation.update(cached?.reconciliation ?? null);
   failures.update(cached?.failureEvents ?? []);
 }
@@ -200,17 +274,42 @@ async function refresh(): Promise<void> {
 async function startBackfill(mode: 'recent' | 'full'): Promise<void> {
   if (!sessionId) return;
   const selected = sessionId;
+  const selectedScope = scope;
+  const seq = ++postSeq;
   busy = true;
   render();
   try {
-    const result = await servicePost(`/v1/session/${encodeURIComponent(selected)}/backfill`, { scope, mode });
+    const result = await servicePost<BackfillEnvelope>(`/v1/session/${encodeURIComponent(selected)}/backfill`,
+      { scope: selectedScope, mode, trigger: 'manual' });
+    if (seq !== postSeq || selected !== sessionId || selectedScope !== scope) return; // stale/out-of-order response
     if (!result.ok) showError(result.error.code);
+    else if (result.data?.job?.jobId) {
+      trackJob({ seq, job: result.data.job, sessionId: selected, scope: selectedScope, hostAnnounced: false });
+    }
     await loadSessions(false);
   } catch (error) {
     showError(transportFailure(error).error.code);
   } finally {
-    busy = false;
+    if (seq === postSeq) { busy = false; await refresh(); }
+  }
+}
+
+/** Automatic own/recent announcement for the host-selected chat, once per selection. */
+async function announceCurrent(id: string): Promise<void> {
+  const seq = ++postSeq;
+  cleared = false;
+  try {
+    const result = await servicePost<BackfillEnvelope>(`/v1/session/${encodeURIComponent(id)}/backfill`,
+      { scope: 'own', mode: 'recent', trigger: 'panel-open' });
+    if (seq !== postSeq || id !== sessionId) return; // superseded selection/clear
+    if (!result.ok) showError(result.error.code);
+    else if (result.data?.job?.jobId) {
+      trackJob({ seq, job: result.data.job, sessionId: id, scope: 'own', hostAnnounced: true });
+    }
+    await loadSessions(false);
     await refresh();
+  } catch (error) {
+    if (seq === postSeq) showError(transportFailure(error).error.code);
   }
 }
 
@@ -227,6 +326,16 @@ async function cancelBackfill(): Promise<void> {
 
 onServiceEvent(() => { void refresh(); });
 
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) stopPolling(true); // refresh exactly once on hidden-stop
+  else if (!cleared && tracked && !TERMINAL.has(tracked.job.state)) {
+    void refresh();
+    startPolling(tracked);
+  }
+});
+window.addEventListener('pagehide', () => stopPolling(false));
+window.addEventListener('beforeunload', () => stopPolling(false));
+
 host.onReady((ctx) => {
   applyHostReady(ctx, document.documentElement); // every snapshot, no remount
   const nextLocale = (ctx as any).locale ?? (ctx as any).language ?? undefined;
@@ -240,6 +349,9 @@ host.onReady((ctx) => {
   if (hostSessionId && hostSessionId !== appliedHostSessionId) {
     appliedHostSessionId = hostSessionId;
     sessionId = hostSessionId;
+    postSeq += 1; tracked = null; stopPolling(false);
+    // Exactly one automatic recent request per genuine host selection.
+    void announceCurrent(hostSessionId);
   }
   void loadSessions(false).then(() => {
     if (!sessionId && sessionPage.items.length > 0) sessionId = sessionPage.items[0].sessionId;
@@ -254,5 +366,16 @@ export const __panelTest = {
     hostTokens = tokens; hostSessionId = hostSession; render();
   },
   getCached(): SummaryDTO | null { return cached; },
-  getBusy(): boolean { return busy; }
+  getBusy(): boolean { return busy; },
+  getTrackedJob(): JobDTO | null { return trackedJob(); },
+  getPolling(): boolean { return pollTimer !== null; },
+  setScope(next: Scope): void {
+    scope = next; treePage = null;
+    const hostJob = tracked?.hostAnnounced && tracked.scope === 'own'
+      && tracked.job.mode === 'recent' && tracked.job.trigger === 'panel-open';
+    if (tracked && !hostJob) { postSeq += 1; tracked = null; stopPolling(false); }
+    void refresh();
+  },
+  select(id: string): void { sessionId = id; treePage = null; postSeq += 1; tracked = null; stopPolling(false); void refresh(); },
+  manualBackfill(mode: 'recent' | 'full'): void { void startBackfill(mode); }
 };

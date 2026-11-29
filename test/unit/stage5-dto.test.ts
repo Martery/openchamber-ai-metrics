@@ -135,7 +135,7 @@ describe('Stage 5 breakdown sorting', () => {
       expect(byCost.nextCursor).not.toBeNull();
       // A cursor encoded for cost must not silently page a tokens-sorted list.
       expect(decodeCursor(byCost.nextCursor, {
-        sourceId: 'src', kind: 'breakdowns', scope: 'own', revision: '0',
+        sourceId: 'src', kind: 'breakdowns', scope: 'own', revision: '0', sourceGeneration: '1',
         settings: JSON.stringify(ctx.backfill.settings), filter: 'agents', sort: 'tokens'
       })).toBeNull();
       expect(get('tokens', byCost.nextCursor!).items[0].label).toBe(byTokens.items[0].label);

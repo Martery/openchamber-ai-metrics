@@ -2,6 +2,7 @@ import type { OpenCodeClient } from './opencode';
 import type { Store } from './store';
 import type { SourceState } from './source';
 import { normalizeSession } from './schemas';
+import { decodeSessionDetail } from './decode';
 import { sessionSnapshot } from './ingest';
 
 export class Reconciler {
@@ -31,7 +32,7 @@ export class Reconciler {
       const payload = await this.client.get<unknown>(`/api/session/${encodeURIComponent(sessionId)}`);
       if (!this.source.isValid(generation)) return;
       const current = this.source.capture();
-      const info = normalizeSession(payload);
+      const info = normalizeSession(decodeSessionDetail(payload, sessionId));
       if (!info) return;
       const snapshot = sessionSnapshot(info);
       if (!snapshot) return;

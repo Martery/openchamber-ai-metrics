@@ -10,7 +10,7 @@ import { Emitter } from './emit';
 import { Backfill } from './backfill';
 import { handleApi, type ApiContext } from './api';
 import { readBody } from './auth';
-import { normalizeSession } from './schemas';
+import { resolveSourceAndResync, resolveWithBackoff, ignoreCaptureState, type ResolutionContext } from './source-resolution';
 import { fail } from '../shared/contracts';
 import { collectTree } from '../shared/tree';
 
@@ -33,6 +33,7 @@ async function start(): Promise<void> {
   let live: LiveCapture | null = null;
   let reconcile: Reconciler | null = null;
   let backfill: Backfill | null = null;
+  let runResolution: (caller: 'startup' | 'clear' | 'reconnect') => Promise<boolean> = async () => false;
   let localReady = false;
   let localBindMs: number | null = null;
   let storageReadyMs: number | null = null;
@@ -59,7 +60,8 @@ async function start(): Promise<void> {
     const handle = (body?: unknown): void => {
       const ctx: ApiContext = {
         store: store!, source: source!, live: live!, backfill: backfill!,
-        localReady, localBindMs, storageReadyMs, captureState
+        localReady, localBindMs, storageReadyMs, captureState,
+        rerunResolution: () => { void runResolution('clear'); }
       };
       const result = handleApi(req.method ?? 'GET', url.pathname, url.searchParams, ctx, body);
       const status = result.ok && url.pathname.endsWith('/backfill') && req.method === 'POST' ? 202 : (result.ok ? 200 : 400);
@@ -99,14 +101,33 @@ async function start(): Promise<void> {
     return collectTree(sessionId, nodes, true).rootId;
   }, (_sessionId) => store!.aggregateVersion('global'));
   let resyncDone = false;
+  let resolutionPending = false;
+  let resolutionOrigin: 'startup' | 'clear' | 'reconnect' = 'startup';
+  let stickyFailure = false;
+  let scheduledOrigin: 'startup' | 'clear' | 'reconnect' | null = null;
+  let resolutionTimer: ReturnType<typeof setTimeout> | null = null;
+  let resolutionBackoffMs = 1000;
+  const scheduleResolutionRetry = (): void => {
+    if (resolutionTimer || !resolutionPending) return;
+    // The origin is captured once for this scheduled retry: a concurrent
+    // reconnect cannot replace a pending startup/clear failure mode.
+    if (scheduledOrigin === null) scheduledOrigin = resolutionOrigin;
+    const delay = resolutionBackoffMs;
+    resolutionBackoffMs = Math.min(resolutionBackoffMs * 2, 30_000);
+    resolutionTimer = setTimeout(() => {
+      resolutionTimer = null;
+      const origin = scheduledOrigin ?? resolutionOrigin;
+      scheduledOrigin = null;
+      retryResolutionNow(origin);
+    }, delay);
+    resolutionTimer.unref?.();
+  };
   const maybeLive = (): void => {
-    // Only a committed live final step sets LiveCapture.firstCommitSeen;
-    // backfill/discovery/reconcile commits never satisfy this gate.
     if (resyncDone && captureState !== 'permission_required' && captureState !== 'history_only'
-      && live?.readyForLive) captureState = 'live';
+      && captureState !== 'source_failure' && live?.readyForLive) captureState = 'live';
   };
   const onChanged = (sessionId: string): void => {
-    live?.markResynced(sessionId);
+    live?.markProcessed(sessionId);
     emitter.hint(sessionId, store!.aggregateVersion(sessionId));
     maybeLive();
   };
@@ -115,13 +136,15 @@ async function start(): Promise<void> {
     live?.stop(); // close the existing SSE; no further reads or retries
   };
   reconcile = new Reconciler(client, store, source, onChanged, permissionFailure);
-  backfill = new Backfill(client, store, source, onChanged, permissionFailure);
+  backfill = new Backfill(client, store, source, onChanged, permissionFailure, () => live?.dirtySessions ?? []);
   live = new LiveCapture(client, store, source, {
     onSessionChanged: onChanged,
     onReconcile: (sessionId) => reconcile!.schedule(sessionId),
     onFirstCommit: () => { maybeLive(); },
     onCaptureState: (state) => {
-      // Allow live → reconnecting → catching_up → live, plus history-only.
+      // While source identity is unresolved, ignore non-recovery callbacks
+      // (e.g. reconnecting) so a healthy stream cannot clear sticky failure.
+      if (ignoreCaptureState(captureState, state, resolutionPending)) return;
       if (state === 'history_only') captureState = 'history_only';
       else if (captureState !== 'history_only') captureState = state;
     },
@@ -129,56 +152,79 @@ async function start(): Promise<void> {
     onPermissionRequired: (state) => {
       captureState = state; // cached metrics remain visible; no reconnect retries
       live?.stop(); // close the stream opened before the permission failure
+    },
+    onReconnectResolve: async () => {
+      // Reconnect backoff keeps retrying generation-checked resolution even
+      // after a bounded cycle was exhausted, but a sticky startup/clear failure
+      // origin is preserved so it cannot be downgraded to reconnecting/catching_up.
+      const caller = stickyFailure ? (scheduledOrigin ?? resolutionOrigin) : 'reconnect';
+      const ok = await runResolution(caller);
+      if (ok) { resolutionPending = false; maybeLive(); }
+      return ok;
     }
   });
 
-  // Start the filtered stream before the initial resync; go live only after a
-  // generation-checked commit from that stream has been applied.
+  const resolutionContext = (): ResolutionContext => ({
+    client, store: store!, source: source!, live: live!, backfill: backfill!, reconcile: reconcile!,
+    setCaptureState: (state) => {
+      // A sticky startup/clear failure stays visible across scheduled retries;
+      // resolution progress must not clear it until a current-generation success.
+      if (stickyFailure && state === 'resolving_source') return;
+      captureState = state;
+    }
+  });
+
+  const applyResolutionOutcome = (outcome: Awaited<ReturnType<typeof resolveSourceAndResync>>, caller: 'startup' | 'clear' | 'reconnect'): boolean => {
+    if (outcome.ok) {
+      resolutionPending = false;
+      stickyFailure = false;
+      scheduledOrigin = null;
+      if (resolutionTimer) { clearTimeout(resolutionTimer); resolutionTimer = null; }
+      resolutionBackoffMs = 1000;
+      resyncDone = true;
+      // Only a successful generation-checked resolution clears sticky failure.
+      if (captureState === 'source_failure') captureState = 'catching_up';
+      maybeLive();
+      return true;
+    }
+    if (outcome.kind === 'permission' || outcome.kind === 'unsupported') return false;
+    resyncDone = false;
+    resolutionPending = true; // recurring retry, including after backoff exhaustion
+    scheduleResolutionRetry();
+    // Startup/clear failures stay sticky; a reconnect-originated failure keeps
+    // its backoff state unless a sticky source failure was already in force.
+    if (caller === 'reconnect' && !stickyFailure && captureState !== 'source_failure') {
+      captureState = (live as any)?.streamReady ? 'catching_up' : 'reconnecting';
+      return false;
+    }
+    stickyFailure = true;
+    captureState = 'source_failure';
+    return false;
+  };
+
+  runResolution = async (caller) => {
+    // A concurrent reconnect must not replace a pending startup/clear origin.
+    if (!stickyFailure || caller !== 'reconnect') resolutionOrigin = caller;
+    const { outcome } = await resolveWithBackoff(resolutionContext());
+    return applyResolutionOutcome(outcome, caller);
+  };
+
+  // Scheduled retries preserve the originating failure mode so startup/clear
+  // retries cannot downgrade sticky source_failure into catching_up/live.
+  const retryResolutionNow = (origin: 'startup' | 'clear' | 'reconnect'): void => {
+    void resolveSourceAndResync(resolutionContext()).then((outcome) => applyResolutionOutcome(outcome, origin));
+  };
+
+  // Start the filtered stream before the initial resolution.
   captureState = 'catching_up';
-  // No SSE frame may commit until the initial source identity is resolved.
   live!.pauseFrames();
   live.start();
-  try {
-    const resolutionGeneration = source.capture();
-    const page = await client.get<{ data?: unknown[] }>('/api/session?parentID=null&order=desc&limit=100');
-    if (!source.isValid(resolutionGeneration)) throw new Error('stale resolution');
-    const sessions = Array.isArray(page?.data) ? page.data : [];
-    const rotated = source.registerStable(
-      sessions.map((value) => normalizeSession(value)?.id).filter((id): id is string => !!id),
-      sessions.map((value) => normalizeSession(value)?.projectId).filter((id): id is string => !!id)
-    );
-    if (rotated) {
-      // Old-source work can no longer commit: retire jobs/chains and rebuild
-      // the stream under the new namespace before accepting new frames.
-      backfill!.cancelAll();
-      reconcile!.stop();
-      resyncDone = false;
-      live!.restartForSourceRotation();
-      live!.completeInitialResync();
-      resyncDone = true;
-    }
-    live.lastResyncAt = Date.now();
-    resyncDone = true;
-    maybeLive();
-    live!.completeInitialResync();
-    // Only now may buffered frames be applied; old-source frames are dropped
-    // by handleFrame's generation/source guards after a rotation.
-    live!.resumeFrames();
-    backfill!.resumeOnStartup();
-  } catch (error) {
-    if ((error as { code?: string } | null)?.code === 'PERMISSION_REQUIRED') {
-      // Permission failure is not an optional-route degradation: stop reads,
-      // keep cached data and never fall back to history-only or reconnect.
-      source.blockReads();
-      captureState = 'permission_required';
-      live!.stop();
-    } else {
-      captureState = 'history_only';
-      live!.resumeFrames();
-    }
-  }
+  const resolved = await runResolution('startup');
+  if (resolved) backfill!.resumeOnStartup();
 
   const shutdown = (): void => {
+    if (resolutionTimer) { clearTimeout(resolutionTimer); resolutionTimer = null; }
+    scheduledOrigin = null;
     captureState = 'stopped';
     live?.stop();
     reconcile?.stop();

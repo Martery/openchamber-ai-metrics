@@ -1,4 +1,4 @@
-import type { Page, Scope, SessionListItem, SummaryDTO, StatusDTO, TreeRowDTO } from '../shared/contracts';
+import type { JobDTO, Page, Scope, SessionListItem, SummaryDTO, StatusDTO, TreeRowDTO } from '../shared/contracts';
 import { fmtInt, fmtUsd } from './components';
 import { collapsible, el, shortId, stateBlock } from './ui';
 import { mountSelect, mountButton } from '@openchamber/sdk/ui';
@@ -15,8 +15,36 @@ export type HistoryCallbacks = {
 
 export type HistoryView = {
   update: (sessions: Page<SessionListItem>, selectedId: string | null, scope: Scope, summary: SummaryDTO | null,
-    status: StatusDTO | null, tree: Page<TreeRowDTO> | null, busy: boolean) => void;
+    status: StatusDTO | null, tree: Page<TreeRowDTO> | null, busy: boolean, trackedJob?: JobDTO | null) => void;
 };
+
+/** Static, extension-authored labels only; never render upstream error text. */
+export const ERROR_LABELS: Record<string, string> = {
+  PERMISSION_REQUIRED: 'Permission required. Cached metrics are preserved.',
+  NOT_FOUND: 'Chat unavailable.',
+  PARENT_UNAVAILABLE: 'Parent history unavailable; tree history is incomplete.',
+  PARENT_CYCLE: 'Parent history unavailable; tree history is incomplete.',
+  DEPTH_LIMIT: 'Parent history unavailable; tree history is incomplete.',
+  CURSOR_CYCLE: 'Pagination cursor loop; history is incomplete.',
+  CAP_EXCEEDED: 'Response too large; committed data was retained.',
+  TRANSFER_CAP_EXCEEDED: 'Response too large; committed data was retained.',
+  SOURCE_UNAVAILABLE: 'OpenCode is temporarily unavailable; retry when ready.',
+  RATE_LIMITED: 'OpenCode is temporarily unavailable; retry when ready.',
+  NETWORK_ERROR: 'OpenCode is temporarily unavailable; retry when ready.',
+  REDIRECT_REFUSED: 'OpenCode is temporarily unavailable; retry when ready.',
+  JSON_INACTIVITY: 'OpenCode is temporarily unavailable; retry when ready.',
+  INVALID_RESPONSE: 'OpenCode returned invalid data; committed data was retained.',
+  ABORTED: 'Job stopped; committed data was retained.',
+  STALE_BATCH: 'Job stopped; committed data was retained.',
+  SOURCE_ROTATED: 'Job stopped; committed data was retained.',
+  SUPERSEDED_BY_FULL: 'Job stopped; committed data was retained.'
+};
+
+export const errorLabel = (errorClass: string | null | undefined): string | null =>
+  errorClass ? (ERROR_LABELS[errorClass] ?? 'Backfill failed; committed data was retained.') : null;
+
+const unknownLabel = (value: number | boolean | null | undefined): string =>
+  value === null || value === undefined ? 'Unknown' : String(value);
 
 export function mountHistory(container: HTMLElement, callbacks: HistoryCallbacks): HistoryView {
   const root = el('section', 'oc-history');
@@ -71,19 +99,29 @@ export function mountHistory(container: HTMLElement, callbacks: HistoryCallbacks
   container.append(root);
 
   return {
-    update(sessionPage, selectedId, currentScope, summary, statusDTO, tree, busy) {
+    update(sessionPage, selectedId, currentScope, summary, statusDTO, tree, busy, trackedJob = null) {
       picker.update({
         value: selectedId,
         options: sessionPage.items.map((item) => ({
           id: item.sessionId,
           label: shortId(item.sessionId),
-          hint: `${item.indexedSteps} steps · ${item.historyComplete ? 'complete' : 'partial'}`
+          hint: `${unknownLabel(item.indexedSteps)} steps · ${item.isCurrent ? 'current · ' : ''}${item.historyComplete === null || item.historyComplete === undefined ? 'Unknown' : item.historyComplete ? 'complete' : 'partial'}`
         }))
       });
       scope.update({ value: currentScope });
       const capture = statusDTO?.captureState ?? 'unknown';
-      status.textContent = `${capture}${summary?.historyCoverage.complete === false ? ' · Partial history' : ''}${statusDTO?.eventGapCount ? ' · Event gap' : ''}`;
-      status.dataset.tone = capture;
+      // Only the resolved relevant job from main.ts is rendered. A status or
+      // summary fallback here would surface unrelated sessions' jobs.
+      const job: JobDTO | null = trackedJob ?? null;
+      const jobText = job
+        ? ` · ${job.state} ${job.mode}/${job.scope} · ${job.pagesCommitted} pages`
+          + ` · chat ${job.currentSession ? shortId(job.currentSession) : '—'}`
+          + `${job.sessionsTotal ? ` · ${job.sessionsCompleted}/${job.sessionsTotal} chats` : ''}`
+          + `${job.state === 'completed' && job.mode === 'recent' ? ' (history still partial)' : ''}`
+        : '';
+      const jobError = job?.errorClass ? ` · ${errorLabel(job.errorClass)}` : '';
+      status.textContent = `${capture}${jobText}${jobError}${summary?.historyCoverage.complete === false ? ' · Partial history' : ''}${statusDTO?.eventGapCount ? ' · Event gap' : ''}`;
+      status.dataset.tone = job?.errorClass ? 'error' : capture;
       refresh.update({ disabled: busy || !selectedId });
       recent.update({ disabled: busy || !selectedId });
       full.update({ disabled: busy || !selectedId });
@@ -116,8 +154,8 @@ export function mountHistory(container: HTMLElement, callbacks: HistoryCallbacks
       for (const item of sessionPage.items) {
         const row = el('div', 'oc-tree-row');
         row.append(el('span', '', shortId(item.sessionId)));
-        row.append(el('span', 'oc-num', `${item.indexedSteps} steps`));
-        row.append(el('span', 'oc-muted', item.historyComplete ? 'complete' : 'partial'));
+        row.append(el('span', 'oc-num', `${unknownLabel(item.indexedSteps)} steps`));
+        row.append(el('span', 'oc-muted', `${item.isCurrent ? 'current · ' : ''}${item.historyComplete === null || item.historyComplete === undefined ? 'Unknown' : item.historyComplete ? 'complete' : 'partial'}`));
         sessionsList.append(row);
       }
       if (sessionPage.items.length === 0) sessionsList.append(el('p', 'oc-muted', 'No recent chats known yet.'));

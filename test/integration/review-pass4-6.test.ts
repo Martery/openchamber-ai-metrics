@@ -144,8 +144,8 @@ describe('Pass 4 — transport classes and permissions', () => {
   });
 });
 
-describe('Pass 5 — first-commit live gating', () => {
-  it('stays catching_up for resync-only/non-live commits and goes live only after a live final step', async () => {
+describe('Pass 5 — readiness truth table (no first-commit gate)', () => {
+  it('reaches live from current-generation resolution plus stream/resync readiness without a new live event', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'oc-p5-gate-'));
     const { store, source } = setup(dir);
     try {
@@ -164,15 +164,21 @@ describe('Pass 5 — first-commit live gating', () => {
       });
       live.start();
       (live as any).streamReady = true;
+      // Readiness requires a current-generation resolution, not a final commit.
+      live.setSourceResolutionGeneration(source.capture() - 1);
       live.completeInitialResync();
       expect(live.readyForLive).toBe(false);
       expect(states).not.toContain('live');
-      (live as any).onSessionChanged?.('ses_x'); // backfill/reconcile-style change
-      expect(live.readyForLive).toBe(false);
+      live.setSourceResolutionGeneration(source.capture());
+      (live as any).emitState();
+      expect(live.readyForLive).toBe(true);
+      expect(states).toContain('live');
+      // Ordinary backfill/reconcile/live commits never clear resync ownership.
+      (live as any).onSessionChanged?.('ses_x');
+      expect(live.readyForLive).toBe(true);
       await (live as any).fetchAndCommit(source.capture(), 'ses_x', 'msg1', 'dedupe-1');
       expect(firstCommits).toContain('ses_x');
       expect(live.readyForLive).toBe(true);
-      expect(states).toContain('live');
 
       live.resetAfterClear();
       expect(live.readyForLive).toBe(false);
@@ -322,7 +328,7 @@ describe('Pass 6 — unreadable and interrupted steps', () => {
     let store = new Store(dir);
     store.setMeta('source_id', 'src');
     try {
-      expect(SCHEMA_VERSION).toBe(6);
+      expect(SCHEMA_VERSION).toBe(7);
       store.upsertSession('src', { sessionId: 'ses_x', parentId: null, projectId: null, createdAt: 1,
         activityAt: null, archived: 0, deleted: 0, historyState: 'partial', indexedCount: 0,
         oldestIndexedAt: null, newestIndexedAt: null, liveCaptureStart: null, costUsd: null,

@@ -99,7 +99,8 @@ describe('Pass 3 — cursor and traversal', () => {
         }
       };
       const backfill = new Backfill(client, store, source, () => {});
-      const found = await (backfill as any).discover('ses_root', source.capture()) as Array<{ id: string }>;
+      const found = await (backfill as any).discover('ses_root', source.capture(),
+        (backfill as any).token('probe'), 'probe', 'tree') as Array<{ id: string }>;
       expect(found.length).toBe(1 + 150 * 5);
     } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
   }, 60000);
@@ -153,7 +154,8 @@ describe('Pass 3 — cursor and traversal', () => {
         }
       };
       const backfill = new Backfill(client, store, source, () => {});
-      await expect((backfill as any).discover('ses_root', source.capture())).rejects.toMatchObject({ code: 'CURSOR_CYCLE' });
+      await expect((backfill as any).discover('ses_root', source.capture(),
+        (backfill as any).token('probe'), 'probe', 'tree')).rejects.toMatchObject({ code: 'CURSOR_CYCLE' });
       expect(seen).toBe(true);
       expect(store.sessionSnapshot('ses_root')?.historyState).not.toBe('complete');
     } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }

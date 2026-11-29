@@ -48,6 +48,25 @@ export class OpenCodeError extends Error {
   }
 }
 
+/** Only these compact classes may be persisted or rendered. */
+export const ERROR_CLASS_ALLOWLIST = [
+  'PERMISSION_REQUIRED', 'NOT_FOUND', 'PARENT_UNAVAILABLE', 'PARENT_CYCLE', 'DEPTH_LIMIT',
+  'CURSOR_CYCLE', 'CAP_EXCEEDED', 'TRANSFER_CAP_EXCEEDED', 'SOURCE_UNAVAILABLE',
+  'RATE_LIMITED', 'NETWORK_ERROR', 'REDIRECT_REFUSED', 'JSON_INACTIVITY', 'INVALID_RESPONSE',
+  'ABORTED', 'STALE_BATCH', 'SOURCE_ROTATED', 'SUPERSEDED_BY_FULL', 'BACKFILL_FAILED'
+] as const;
+
+/** Normalize any legacy/raw error code to the allowlist; never retain raw text. */
+export function normalizeErrorClass(code: unknown): string | null {
+  if (code === null || code === undefined) return null;
+  const value = typeof code === 'string' ? code : '';
+  if (value === '') return null;
+  if (value === 'EMPTY_RESPONSE') return TRANSPORT_ERRORS.INVALID_RESPONSE;
+  if (value === 'REQUEST_FAILED') return 'SOURCE_UNAVAILABLE';
+  if (value === 'SSE_HEADER_INACTIVITY' || value === 'SSE_INACTIVITY') return TRANSPORT_ERRORS.JSON_INACTIVITY;
+  return (ERROR_CLASS_ALLOWLIST as readonly string[]).includes(value) ? value : 'BACKFILL_FAILED';
+}
+
 async function withSemaphore<T>(slots: { active: number; waiters: Array<() => void> }, task: () => Promise<T>): Promise<T> {
   const acquire = async (): Promise<void> => {
     if (slots.active < 2) { slots.active += 1; return; }

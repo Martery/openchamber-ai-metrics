@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { normalizeErrorClass } from './opencode';
 
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 7;
 
 export function migrate(db: DatabaseSync): void {
   const current = Number((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version);
@@ -219,5 +220,32 @@ export function migrate(db: DatabaseSync): void {
       PRAGMA user_version = 6;
       COMMIT;
     `);
+  }
+
+  if (current < 7) {
+    // One atomic transaction: a failure in any step (including error_class
+    // normalization) rolls back columns, backfills, indexes and the version.
+    db.exec('BEGIN');
+    try {
+      const jobColumns = new Set((db.prepare('PRAGMA table_info(jobs)').all() as Array<{ name: string }>).map((row) => row.name));
+      if (!jobColumns.has('trigger')) db.exec("ALTER TABLE jobs ADD COLUMN trigger TEXT NOT NULL DEFAULT 'manual'");
+      if (!jobColumns.has('sessions_total')) db.exec('ALTER TABLE jobs ADD COLUMN sessions_total INTEGER NOT NULL DEFAULT 0');
+      if (!jobColumns.has('sessions_completed')) db.exec('ALTER TABLE jobs ADD COLUMN sessions_completed INTEGER NOT NULL DEFAULT 0');
+      if (!jobColumns.has('started_at')) db.exec('ALTER TABLE jobs ADD COLUMN started_at INTEGER NOT NULL DEFAULT 0');
+      if (!jobColumns.has('finished_at')) db.exec('ALTER TABLE jobs ADD COLUMN finished_at INTEGER');
+      // Legacy rows have no separate start record; terminal rows are finished.
+      db.exec('UPDATE jobs SET started_at=updated_at WHERE started_at=0');
+      db.exec("UPDATE jobs SET finished_at=updated_at WHERE state IN ('completed','failed')");
+      db.exec('CREATE INDEX IF NOT EXISTS idx_jobs_lane ON jobs(source_id, session_id, scope, updated_at DESC, job_id DESC)');
+      db.exec('CREATE INDEX IF NOT EXISTS idx_jobs_state ON jobs(source_id, state, updated_at DESC, job_id DESC)');
+      // Normalize legacy error classes through the same allowlist used on read.
+      const rows = db.prepare('SELECT job_id, error_class FROM jobs').all() as Array<{ job_id: string; error_class: string | null }>;
+      const update = db.prepare('UPDATE jobs SET error_class=? WHERE job_id=?');
+      for (const row of rows) {
+        if (row.error_class) update.run(normalizeErrorClass(row.error_class), row.job_id);
+      }
+      db.exec('PRAGMA user_version = 7');
+      db.exec('COMMIT');
+    } catch (error) { db.exec('ROLLBACK'); throw error; }
   }
 }

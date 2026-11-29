@@ -6,6 +6,7 @@ import type { SourceState } from './source';
 import { normalizeEvent, normalizeMessage, normalizeSession, type NormalizedEvent } from './schemas';
 import { extractMessageExtras, extractStep, extractTools, sessionSnapshot } from './ingest';
 import { MAX_TRANSFER_BYTES, TRANSPORT_ERRORS, OpenCodeError, classifyTransportError } from './opencode';
+import { decodeSessionDetail, decodeMessageDetail, decodeMessagePage } from './decode';
 
 let fallbackLocalNonce = 0;
 const MAX_COMPLETED_READS = 512;
@@ -46,6 +47,8 @@ export type LiveHooks = {
   onCaptureState?: (state: string) => void;
   onResync?: () => void;
   onPermissionRequired?: (state: string) => void;
+  /** Reconnect must rerun generation-checked source resolution before completing resync. */
+  onReconnectResolve?: () => Promise<boolean>;
 };
 
 export class LiveCapture {
@@ -66,6 +69,8 @@ export class LiveCapture {
   }
   private readonly backoff = [1000, 2000, 4000, 8000, 30000];
   private firstCommitSeen = false;
+  /** Set only by the shared generation-checked resolution routine. */
+  private sourceResolutionGeneration: number | null = null;
   private streamReady = false;
   private resyncComplete = false;
   private readonly watched = new Map<string, number>();
@@ -109,7 +114,18 @@ export class LiveCapture {
   get isRunning(): boolean { return this.running; }
   /** Explicit readiness gate: live requires an established stream AND completed resync. */
   get readyForLive(): boolean {
-    return this.running && this.streamReady && this.resyncComplete && this.firstCommitSeen;
+    return this.running
+      && this.sourceResolutionGeneration === this.source.capture()
+      && this.streamReady
+      && this.resyncComplete
+      && this.resyncRequired.size === 0
+      && !this.source.readBlocked
+      && !this.historyOnly;
+  }
+
+  /** Called only by the shared resolution routine after a current-generation success. */
+  setSourceResolutionGeneration(generation: number): void {
+    this.sourceResolutionGeneration = generation;
   }
   get queueDepth(): number { return this.dirty.size; }
   get dirtySessions(): string[] { return [...this.dirty]; }
@@ -154,6 +170,7 @@ export class LiveCapture {
     this.streamReady = false;
     this.resyncComplete = false;
     this.firstCommitSeen = false;
+    this.sourceResolutionGeneration = null;
     if (this.safetyTimer) clearInterval(this.safetyTimer);
     this.safetyTimer = null;
     for (const timer of this.reconnectTimers) clearTimeout(timer);
@@ -199,6 +216,7 @@ export class LiveCapture {
     this.lastEventAt = null;
     this.eventGapCount = 0;
     this.firstCommitSeen = false;
+    this.sourceResolutionGeneration = null;
     this.retries = 0;
   }
 
@@ -213,11 +231,17 @@ export class LiveCapture {
     this.resyncRetryCounts.delete(sessionId);
   }
 
+  /** Ordinary commits may clear the dirty flag, never resync ownership. */
+  markProcessed(sessionId: string): void {
+    this.dirty.delete(sessionId);
+    this.resyncRetryCounts.delete(sessionId);
+  }
+
   private emitState(): void {
     if (!this.running) return;
     if (this.historyOnly) this.hooks.onCaptureState?.('history_only');
     else if (!this.resyncComplete && !this.streamReady) this.hooks.onCaptureState?.('reconnecting');
-    else if (!this.resyncComplete || !this.streamReady || !this.firstCommitSeen) this.hooks.onCaptureState?.('catching_up');
+    else if (!this.readyForLive) this.hooks.onCaptureState?.('catching_up');
     else this.hooks.onCaptureState?.('live');
   }
 
@@ -225,6 +249,9 @@ export class LiveCapture {
     this.streamReady = false;
     this.resyncComplete = false;
     this.firstCommitSeen = false;
+    this.historyOnly = false;
+    this.filterTypes = [...FILTER_TYPES];
+    this.sourceResolutionGeneration = null;
     this.completedReads.clear();
     this.inFlight.clear();
     this.dirty.clear();
@@ -279,6 +306,13 @@ export class LiveCapture {
         throw error;
       } finally { clearTimeout(headerTimer); }
     };
+    const unsupportedStream = (): void => {
+      // Unsupported route/method (404/405/501) or refused filter: history-only
+      // with no stream and no unfiltered retry.
+      this.historyOnly = true;
+      this.streamReady = false;
+      this.hooks.onCaptureState?.('history_only');
+    };
     try {
       let response = await openStream(this.filterTypes);
       if (response.status === 401 || response.status === 403) {
@@ -286,8 +320,12 @@ export class LiveCapture {
         this.hooks.onPermissionRequired?.('permission_required');
         return;
       }
+      if (response.status === 404 || response.status === 405 || response.status === 501) {
+        unsupportedStream();
+        return;
+      }
       // Only a 400 filter rejection negotiates the fallback subset.
-      if (response.status === 400 && this.filterTypes !== FALLBACK_TYPES) {
+      if (response.status === 400 && this.filterTypes.join(',') !== FALLBACK_TYPES.join(',')) {
         this.filterTypes = [...FALLBACK_TYPES];
         response = await openStream(this.filterTypes);
         if (response.status === 401 || response.status === 403) {
@@ -295,11 +333,18 @@ export class LiveCapture {
           this.hooks.onPermissionRequired?.('permission_required');
           return;
         }
+        if (response.status === 404 || response.status === 405 || response.status === 501) {
+          unsupportedStream();
+          return;
+        }
       }
       if (response.status === 400) {
         // All filtered streams refused: history-only, never an unfiltered subscription.
-        this.historyOnly = true;
-        this.hooks.onCaptureState?.('history_only');
+        unsupportedStream();
+        return;
+      }
+      if (response.status === 404 || response.status === 405 || response.status === 501) {
+        unsupportedStream();
         return;
       }
       if (!response.ok) throw new OpenCodeError(`SSE_${response.status}`);
@@ -353,11 +398,19 @@ export class LiveCapture {
     this.eventGapCount += 1;
     this.readAbort?.abort(); // abort stale in-flight JSON reads
     this.readAbort = null;
-    if (typeof this.source.bump === 'function') this.source.bump(); // stale batches must not commit
+    try { if (typeof this.source.bump === 'function') this.source.bump(); } // stale batches must not commit
+    catch { return; } // store already closed during teardown
     this.streamReady = false;
     this.resyncComplete = false;
     this.emitState(); // reconnecting (held briefly so services can observe the transition)
     await new Promise((resolve) => setTimeout(resolve, 100));
+    // Reconnect must rerun generation-checked source resolution before any
+    // resync completion can satisfy readiness. A transient failure keeps the
+    // capture in reconnecting/catching_up and schedules backoff via the caller.
+    if (this.hooks.onReconnectResolve && !(await this.hooks.onReconnectResolve())) {
+      // The connect loop's finally schedules reconnect backoff; do not complete resync.
+      return;
+    }
     for (const sessionId of this.watched.keys()) this.resyncRequired.add(sessionId);
     for (const sessionId of this.dirty) this.resyncRequired.add(sessionId);
     const captured = this.source.capture();
@@ -420,9 +473,9 @@ export class LiveCapture {
         const route: string = cursor
           ? `/api/session/${encodeURIComponent(sessionId)}/message?cursor=${encodeURIComponent(cursor)}&limit=50`
           : `/api/session/${encodeURIComponent(sessionId)}/message?order=desc&limit=50`;
-        const result: TailPage = await this.client.get<TailPage>(route, signal);
+        const result = decodeMessagePage(await this.client.get<unknown>(route, signal));
         if (!this.source.isValid(generation)) return false;
-        const rows = Array.isArray(result?.data) ? result.data : [];
+        const rows = result.data;
         const extracted: Array<{ step: NonNullable<ReturnType<typeof extractStep>>; tools: ReturnType<typeof extractTools> }> = [];
         let reachedKnownBoundary = false;
         for (const value of rows) {
@@ -544,7 +597,7 @@ export class LiveCapture {
     try {
       const payload = await this.client.get<unknown>(`/api/session/${encodeURIComponent(sessionId)}`, this.readAbort?.signal);
       if (!this.source.isValid(captured) || !this.source.isValid(generation)) return;
-      const info = normalizeSession(payload);
+      const info = normalizeSession(decodeSessionDetail(payload, sessionId));
       if (!info) return;
       const snapshot = sessionSnapshot(info);
       if (!snapshot) return;
@@ -659,7 +712,7 @@ export class LiveCapture {
           generation, () => this.source.capture()
         );
         if (!committed) return;
-        this.markResynced(sessionId);
+        this.markProcessed(sessionId);
         this.markReadCompleted(dedupeKey);
         if (!this.firstCommitSeen) {
           this.firstCommitSeen = true;
@@ -769,7 +822,7 @@ export class LiveCapture {
       || (!!this.source.sourceId && !!sourceId && this.source.sourceId !== sourceId);
     try {
       const single = await this.client.get(`/api/session/${encodeURIComponent(sessionId)}/message/${encodeURIComponent(messageId)}`, this.readAbort?.signal);
-      return stale() ? null : single;
+      return stale() ? null : decodeMessageDetail(single, messageId);
     } catch (error) {
       if (this.handlePermission(error)) return null;
       const code = (error as { code?: string } | null)?.code;
@@ -786,9 +839,9 @@ export class LiveCapture {
             const route: string = cursor
               ? `/api/session/${encodeURIComponent(sessionId)}/message?cursor=${encodeURIComponent(cursor)}&limit=${limit}`
               : `/api/session/${encodeURIComponent(sessionId)}/message?order=desc&limit=${limit}`;
-            const result: FallbackPage = await this.client.get<FallbackPage>(route, this.readAbort?.signal);
+            const result = decodeMessagePage(await this.client.get<unknown>(route, this.readAbort?.signal));
             if (stale()) return null; // rotation during the fallback: never write history
-            const rows: unknown[] = Array.isArray(result?.data) ? result.data : [];
+            const rows: unknown[] = result.data;
             const found = rows.find((row: unknown) => {
               const value = row as { id?: string; info?: { id?: string } };
               return value?.id === messageId || value?.info?.id === messageId;

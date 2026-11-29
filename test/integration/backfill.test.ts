@@ -270,7 +270,10 @@ describe('Stage 2 backfill integration', () => {
     const job = await waitForJob(s, jobId);
     expect(job.state).toBe('paused');
     expect(s.store.sessionSnapshot(CHILD_B)).not.toBeNull();
-    expect(s.store.getChain(CHILD_B, 'messages:full')?.complete).toBe(1);
+    // A changed descendant set pauses all members together and reopens their
+    // full chains, so even a previously stable member is incomplete/partial.
+    expect(s.store.getChain(CHILD_B, 'messages:full')?.complete).not.toBe(1);
+    expect(s.store.sessionSnapshot(CHILD_B)?.historyState).toBe('partial');
   }, 15000);
 
   it('counts distinct message IDs across a duplicate page and across a restart', async () => {

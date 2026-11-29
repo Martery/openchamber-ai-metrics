@@ -43,10 +43,10 @@ describe('Pass 2 — source namespace rotation', () => {
       expect(sources.n).toBeGreaterThanOrEqual(2);
 
       const oldCursor = encodeCursor({
-        sourceId: oldId, kind: 'steps', scope: 'own', revision: '0', settings: '{}', cursor: 'msg_old'
+        sourceId: oldId, kind: 'steps', scope: 'own', revision: '0', sourceGeneration: '1', settings: '{}', cursor: 'msg_old'
       });
       expect(decodeCursor(oldCursor, {
-        sourceId: source.sourceId, kind: 'steps', scope: 'own', revision: '0', settings: '{}'
+        sourceId: source.sourceId, kind: 'steps', scope: 'own', revision: '0', sourceGeneration: '2', settings: '{}'
       })).toBeNull();
     } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
   });
